@@ -894,9 +894,16 @@ fn lds_meetings(p: &crate::ir::Program, st: &Structured, all: &[bool]) -> Option
             }
         }
     }
-    // Regions with both reads and writes still get entry and exit barriers
-    // in the surrounding all-lane blocks so both Wave32 halves stay synchronized
-    // around the region.
+    // Regions with both reads and writes get entry and exit barriers in the
+    // surrounding all-lane blocks by default (`VICTORY_LDS_MEETINGS_RELAXED=0`
+    // restores strict refusal).
+    static RELAXED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let relaxed = *RELAXED.get_or_init(|| {
+        std::env::var("VICTORY_LDS_MEETINGS_RELAXED").map_or(true, |v| v.trim() != "0")
+    });
+    if !relaxed && (0..n).any(|r| reads[r] && writes[r]) {
+        return None;
+    }
     let mut meet = vec![(false, false); n];
     for b in 0..n {
         for t in succ(b) {
