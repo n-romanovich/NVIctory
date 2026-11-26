@@ -497,6 +497,7 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
 }
 
 #[cfg(test)]
+#[allow(clippy::items_after_test_module)]
 mod tests {
     use super::*;
 
@@ -593,4 +594,41 @@ mod tests {
         assert!(block[at..at + 64].iter().all(|&b| b == 0));
         assert!(block[at + 64..].iter().all(|&b| b == 0xAA), "one line only");
     }
+}
+
+#[cfg(windows)]
+pub(crate) const STUBS_LEN: usize = 64 << 10;
+
+#[cfg(windows)]
+pub(crate) fn jump(from: usize, to: usize) -> Option<[u8; 5]> {
+    let rel = i32::try_from(to as isize - (from as isize + 5)).ok()?;
+    let [a, b, c, d] = rel.to_le_bytes();
+    Some([0xE9, a, b, c, d])
+}
+
+#[cfg(windows)]
+pub(crate) fn near(at: usize) -> Option<usize> {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READWRITE, VirtualAlloc,
+        VirtualQuery,
+    };
+    const STEP: usize = 64 << 10;
+    let mut probe = at.saturating_sub(0x4000_0000) & !(STEP - 1);
+    let end = at.saturating_add(0x4000_0000);
+    while probe < end {
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        if unsafe { VirtualQuery(probe as *const _, &mut info, size_of_val(&info)) } == 0 {
+            break;
+        }
+        if info.State == windows_sys::Win32::System::Memory::MEM_FREE && info.RegionSize >= STUBS_LEN {
+            let p = unsafe {
+                VirtualAlloc(probe as *const _, STUBS_LEN, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE)
+            };
+            if !p.is_null() {
+                return Some(p as usize);
+            }
+        }
+        probe = (info.BaseAddress as usize).saturating_add(info.RegionSize).next_multiple_of(STEP);
+    }
+    None
 }
