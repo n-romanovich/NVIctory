@@ -47,9 +47,25 @@ impl Config {
     /// Loads configuration from the environment and the config file.
     pub fn load() -> Result<Self> {
         let explicit = std::env::var_os("VICTORY_CONFIG").map(PathBuf::from);
-        let path = explicit
-            .clone()
-            .unwrap_or_else(|| PathBuf::from("victory.toml"));
+        let path = if let Some(ref p) = explicit {
+            p.clone()
+        } else {
+            let cwd = PathBuf::from("victory.toml");
+            if cwd.is_file() {
+                cwd
+            } else {
+                std::env::current_exe()
+                    .ok()
+                    .and_then(|exe| {
+                        exe.ancestors()
+                            .skip(1)
+                            .take(4)
+                            .map(|dir| dir.join("victory.toml"))
+                            .find(|cand| cand.is_file())
+                    })
+                    .unwrap_or(cwd)
+            }
+        };
         let file = if path.is_file() {
             let text = std::fs::read_to_string(&path)
                 .with_context(|| format!("reading {}", path.display()))?;
