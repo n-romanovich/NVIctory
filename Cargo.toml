@@ -77,3 +77,11 @@ debug = "line-tables-only"
 # kept in its own folder so it does not evict the plain release build.
 [profile.diag]
 inherits = "release"
+
+# High-throughput performance profile for benchmark verification and release runs.
+[profile.perf]
+inherits = "release"
+lto = "thin"
+codegen-units = 4
+opt-level = 3
+debug = "line-tables-only"
