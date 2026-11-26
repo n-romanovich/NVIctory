@@ -312,6 +312,9 @@ struct Lower<'a> {
     abort: Option<usize>,
     /// Within-block LDS access state for eliding redundant `split_lds` barriers.
     lds_state: LdsHazard,
+    /// Extra LDS dword used to reduce widened branch conditions across the whole
+    /// thread group when `group > 64` so all waves in the group stay in lockstep.
+    group_wide: Option<u32>,
     #[cfg(test)]
     split_lds_barriers: u32,
 }
@@ -1337,6 +1340,7 @@ impl<'a> Lower<'a> {
         let mut lds_meet: Option<(Vec<bool>, Vec<(bool, bool)>)> = None;
         // a console wave64 program in two host waves of 32 (`exchange`)
         let mut exchange: Option<(u32, bool, Vec<bool>)> = None;
+        let mut group_wide: Option<u32> = None;
         // a console wave64 program in host waves of 32: the LDS dword of `wave_base`'s counter
         let mut halves: Option<u32> = None;
         let mut pre_uniform: Option<HashSet<Value>> = None;
@@ -1454,7 +1458,8 @@ impl<'a> Lower<'a> {
                                 }
                             }
                         }
-                        if lds_ok {
+                        let need_gwide = group > 64 && !x.st.wide.is_empty();
+                        if lds_ok && (!need_gwide || s.lds_dwords + 2 * group.div_ceil(64) < 8192) {
                             wave = 32;
                             split_lds = s.lds_dwords > 0 && group > 32;
                             if crosses {
@@ -1462,6 +1467,10 @@ impl<'a> Lower<'a> {
                                 // numbers go through two exchange dwords past the program's LDS
                                 exchange = Some((s.lds_dwords, group <= 32, all));
                                 s.lds_dwords += 2 * group.div_ceil(64);
+                                if need_gwide {
+                                    group_wide = Some(s.lds_dwords);
+                                    s.lds_dwords += 1;
+                                }
                             }
                         }
                     }
@@ -1710,6 +1719,7 @@ impl<'a> Lower<'a> {
             counters: HashMap::new(),
             abort: None,
             lds_state: LdsHazard::Clean,
+            group_wide,
             #[cfg(test)]
             split_lds_barriers: 0,
         }
@@ -4083,6 +4093,26 @@ impl<'a> Lower<'a> {
         let some = self.s.op(c, "waveAnyTrue", Attr::NoUnwind, i1t, 113, &[set]);
         self.s.flags |= flags::WAVE_OPS;
         let some = self.s.m.cast(c, Cast::ZExt, some, i32t);
+        if let Some(gslot) = self.group_wide {
+            // Multi-wave thread group (>64 threads): reduce across the entire group via
+            // one shared LDS dword so every wave takes the exact same branch and inner
+            // `GroupMemoryBarrierWithGroupSync` barriers can never deadlock.
+            let lds = self.s.lds();
+            let idx = self.s.m.i32(gslot);
+            let ptr = self.s.m.element(c, lds, idx);
+            let z = self.s.m.i32(0);
+            self.s.m.store(c, ptr, z);
+            self.group_sync(c);
+            let _ = self.s.m.atomic(c, Rmw::Or, ptr, some);
+            self.group_sync(c);
+            let all_group = self.s.m.load(c, ptr);
+            // the slot is written again only after every thread read it
+            self.group_sync(c);
+            if super::group_sync() != 0 {
+                self.lds_state = LdsHazard::Clean;
+            }
+            return Ok(self.s.m.cmp(c, if any { pred::NE } else { pred::EQ }, all_group, z));
+        }
         let (lo, hi) = self.exchange_halves(c, some);
         let c = self.cur;
         let both = self.s.m.bin(c, Bin::Or, lo, hi);
