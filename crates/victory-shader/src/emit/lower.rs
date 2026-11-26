@@ -72,6 +72,9 @@ pub(crate) struct Lowered {
     /// Whether the program uses wave operations.
     #[cfg(test)]
     pub wave_ops: bool,
+    /// `split_lds` barriers emitted for Wave64-over-Wave32 ordering.
+    #[cfg(test)]
+    pub split_lds_barriers: u32,
 }
 
 pub(crate) struct Parts<'a> {
@@ -307,6 +310,10 @@ struct Lower<'a> {
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
+    /// Within-block LDS access state for eliding redundant `split_lds` barriers.
+    lds_state: LdsHazard,
+    #[cfg(test)]
+    split_lds_barriers: u32,
 }
 
 /// Iterations after which a loop is left (per entry into it), unless
@@ -832,6 +839,28 @@ pub(super) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'s
 /// `VICTORY_GROUP_SYNC=0` ([`super::group_sync`]).
 fn meeting_mode() -> u32 {
     if super::group_sync() == 0 { 8 } else { 1 | 8 }
+}
+
+/// Whether redundant `split_lds` group barriers are elided within an IR block
+/// when no RAW/WAR/atomic LDS hazard exists (`VICTORY_SPLIT_LDS_ELIDE=0`
+/// restores unconditional barriers before every LDS instruction).
+fn split_lds_elide() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SPLIT_LDS_ELIDE").is_none_or(|v| v != "0"))
+}
+
+/// Within-block LDS access state since the last full group barrier, used to
+/// elide redundant `split_lds` `GroupMemoryBarrierWithGroupSync` barriers.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LdsHazard {
+    /// No LDS access since the last full group barrier (safe for any access).
+    Clean,
+    /// Only `ds_read*` since the last full group barrier (RAR safe).
+    ReadOnly,
+    /// Only `ds_write*` since the last full group barrier (WAW safe).
+    WriteOnly,
+    /// Unknown predecessor state or atomic/exchange DS op (barrier needed).
+    Dirty,
 }
 
 /// LDS accesses of a console wave run as two host waves, where some sit in blocks that only
@@ -1661,6 +1690,9 @@ impl<'a> Lower<'a> {
             code_table: None,
             counters: HashMap::new(),
             abort: None,
+            lds_state: LdsHazard::Clean,
+            #[cfg(test)]
+            split_lds_barriers: 0,
         }
     }
 
@@ -2340,9 +2372,16 @@ impl<'a> Lower<'a> {
                 };
                 self.vals.insert(phi.value, val);
             }
+            let mut emitted_entry = false;
             if self.lds_meet.as_ref().is_some_and(|(_, meet)| meet[b].0) {
                 self.lds_meeting();
+                emitted_entry = super::group_sync() != 0;
             }
+            self.lds_state = if emitted_entry || (b == order[0] && preds.is_empty()) {
+                LdsHazard::Clean
+            } else {
+                LdsHazard::Dirty
+            };
             let mut i = 0;
             while i < p.blocks[b].insts.len() {
                 self.inst(b, i)?;
@@ -2382,6 +2421,8 @@ impl<'a> Lower<'a> {
             nonuniform_handles: self.s.nonuniform_handles,
             #[cfg(test)]
             wave_ops: self.s.flags & flags::WAVE_OPS != 0,
+            #[cfg(test)]
+            split_lds_barriers: self.split_lds_barriers,
             dxil: self.s.finish(),
             user_data,
             samplers: self.samplers,
@@ -4971,11 +5012,35 @@ impl<'a> Lower<'a> {
             && !(name.starts_with("ds_swizzle") || name.contains("permute"))
             && self.lds_meet.as_ref().is_none_or(|(all, _)| all[b])
         {
-            // the two host waves of a console wave meet before each LDS access: what the other
-            // half wrote is visible, and what it still reads is not overwritten
-            let mode = self.s.m.i32(meeting_mode());
-            let void = self.s.t.void;
-            self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+            let (emit, next_state) = if split_lds_elide() {
+                if name.starts_with("ds_read") {
+                    (
+                        matches!(self.lds_state, LdsHazard::WriteOnly | LdsHazard::Dirty),
+                        LdsHazard::ReadOnly,
+                    )
+                } else if name.starts_with("ds_write") && !name.contains("rtn") {
+                    (
+                        matches!(self.lds_state, LdsHazard::ReadOnly | LdsHazard::Dirty),
+                        LdsHazard::WriteOnly,
+                    )
+                } else {
+                    (self.lds_state != LdsHazard::Clean, LdsHazard::Dirty)
+                }
+            } else {
+                (true, LdsHazard::Dirty)
+            };
+            self.lds_state = next_state;
+            if emit {
+                // the two host waves of a console wave meet when an LDS hazard exists:
+                // what the other half wrote is visible, and what it still reads is not overwritten
+                let mode = self.s.m.i32(meeting_mode());
+                let void = self.s.t.void;
+                self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+                #[cfg(test)]
+                {
+                    self.split_lds_barriers += 1;
+                }
+            }
         }
         let r = match &inst.fields {
             Fields::Sop { .. } => self.sop(inst),
@@ -4995,10 +5060,14 @@ impl<'a> Lower<'a> {
                 if !waits {
                     mode &= !1;
                 }
+                let syncs = mode & 1 != 0;
                 let mode = self.s.m.i32(mode);
                 let void = self.s.t.void;
                 self.s
                     .op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+                if syncs {
+                    self.lds_state = LdsHazard::Clean;
+                }
                 Ok(())
             }
             Fields::Sopp { .. } => Ok(()),
