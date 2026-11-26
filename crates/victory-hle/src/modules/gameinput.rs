@@ -1146,6 +1146,12 @@ mod host {
             self.empty_until[slot] = None;
             #[allow(unused_mut)]
             let mut pad = convert(&state.Gamepad);
+            if slot == 0
+                && let Some(vk) = bench_auto_enter_vk()
+                && let Some(&(_, button)) = super::FALLBACK_BUTTONS.iter().find(|(key, _)| *key == vk)
+            {
+                pad.buttons |= button;
+            }
             // The scripted keys (`VICTORY_KEYS`) also press the first
             // pad's buttons, by the stand-in pad's table: with a real pad
             // connected the stand-in is not there, and a title that listens
@@ -1166,6 +1172,11 @@ mod host {
             let mut down = scripted();
             #[cfg(not(feature = "diagnostics"))]
             let mut down = Vec::new();
+            if let Some(vk) = bench_auto_enter_vk()
+                && !down.contains(&vk)
+            {
+                down.push(vk);
+            }
             if focused() {
                 // Left/right modifier keys only, as devices report them; no
                 // mouse buttons (below 0x08).
@@ -1196,6 +1207,23 @@ mod host {
             // SAFETY: a valid vibration; an empty slot just fails.
             unsafe { XInputSetState(slot as u32, &speeds) };
         }
+    }
+
+    /// Automated menu entry (`VICTORY_BENCH_AUTO_ENTER=1`): pulses `Enter`
+    /// (`A` on pad 0) every 2.5 s once menus are up until world rendering starts.
+    fn bench_auto_enter_vk() -> Option<u8> {
+        static ENABLED: LazyLock<bool> =
+            LazyLock::new(|| std::env::var_os("VICTORY_BENCH_AUTO_ENTER").is_some_and(|v| v == "1"));
+        static START: LazyLock<Instant> = LazyLock::new(Instant::now);
+        if !*ENABLED || victory_gpu::framelog::world_seen() {
+            return None;
+        }
+        let elapsed = START.elapsed().as_secs_f64();
+        if elapsed < 12.0 {
+            return None;
+        }
+        let phase = (elapsed - 12.0) % 2.5;
+        (phase < 0.2).then_some(0x0D)
     }
 
     /// Debugging aid: `VICTORY_KEYS=<seconds>:<key>,...` holds each key for
