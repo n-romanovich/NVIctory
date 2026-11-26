@@ -923,13 +923,20 @@ fn lds_meetings(p: &crate::ir::Program, st: &Structured, all: &[bool]) -> Option
             }
         }
     }
-    // Regions with both reads and writes get entry and exit barriers in the
-    // surrounding all-lane blocks by default (`VICTORY_LDS_MEETINGS_RELAXED=0`
-    // restores strict refusal).
-    static RELAXED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let relaxed = *RELAXED.get_or_init(|| {
-        std::env::var("VICTORY_LDS_MEETINGS_RELAXED").map_or(true, |v| v.trim() != "0")
+    // Regions with both reads and writes normally return `None` so `widen()`
+    // can promote their surrounding branches to wave-wide uniform branches with
+    // exact barriers. Only when `VICTORY_LDS_MEETINGS_RELAXED=1` is explicitly
+    // set, or during the last-resort `with_lds_meetings_relaxed` pass (after
+    // `widen()` cannot handle multi-wave groups), do we emit entry/exit-only
+    // barriers in the surrounding all-lane blocks.
+    static RELAXED_ENV: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let relaxed_env = *RELAXED_ENV.get_or_init(|| {
+        std::env::var("VICTORY_LDS_MEETINGS_RELAXED").ok().map(|v| v.trim() != "0")
     });
+    let relaxed = match relaxed_env {
+        Some(v) => v,
+        None => LDS_MEETINGS_RELAXED.get(),
+    };
     if !relaxed && (0..n).any(|r| reads[r] && writes[r]) {
         return None;
     }
@@ -997,6 +1004,18 @@ thread_local! {
     static LOCAL_WAVES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_local_waves_any`].
     static LOCAL_ANY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`with_lds_meetings_relaxed`].
+    static LDS_MEETINGS_RELAXED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Last-resort fallback after `widen()` fails (e.g. multi-wave >64 thread groups):
+/// allows `lds_meetings` to emit entry/exit barriers around divergent regions that
+/// both read and write LDS instead of refusing the shader outright.
+pub(super) fn with_lds_meetings_relaxed<R>(f: impl FnOnce() -> R) -> R {
+    let was = LDS_MEETINGS_RELAXED.replace(true);
+    let r = f();
+    LDS_MEETINGS_RELAXED.set(was);
+    r
 }
 
 /// As [`with_local_waves`], with every other use of a lane mask as a number
@@ -3963,6 +3982,9 @@ impl<'a> Lower<'a> {
         let hi = self.s.m.load(at, p1);
         // the slots are written again only after every thread read them
         self.group_sync(at);
+        if super::group_sync() != 0 {
+            self.lds_state = LdsHazard::Clean;
+        }
         (lo, hi)
     }
 
@@ -5010,17 +5032,21 @@ impl<'a> Lower<'a> {
         if self.split_lds
             && matches!(inst.fields, Fields::Ds { .. })
             && !(name.starts_with("ds_swizzle") || name.contains("permute"))
-            && self.lds_meet.as_ref().is_none_or(|(all, _)| all[b])
         {
+            let uniform_block = self.lds_meet.as_ref().is_none_or(|(all, _)| all[b]);
             let (emit, next_state) = if split_lds_elide() {
                 if name.starts_with("ds_read") {
                     (
                         matches!(self.lds_state, LdsHazard::WriteOnly | LdsHazard::Dirty),
                         LdsHazard::ReadOnly,
                     )
-                } else if name.starts_with("ds_write") && !name.contains("rtn") {
+                } else if name.starts_with("ds_write")
+                    && !name.contains("rtn")
+                    && !matches!(name, "ds_write_b8" | "ds_write_b16" | "ds_write_b8_d16_hi" | "ds_write_b16_d16_hi")
+                {
+                    // WAW across Wave32 halves is unsafe if addresses overlap, so only Clean -> WriteOnly elides.
                     (
-                        matches!(self.lds_state, LdsHazard::ReadOnly | LdsHazard::Dirty),
+                        self.lds_state != LdsHazard::Clean,
                         LdsHazard::WriteOnly,
                     )
                 } else {
@@ -5029,16 +5055,30 @@ impl<'a> Lower<'a> {
             } else {
                 (true, LdsHazard::Dirty)
             };
-            self.lds_state = next_state;
-            if emit {
-                // the two host waves of a console wave meet when an LDS hazard exists:
-                // what the other half wrote is visible, and what it still reads is not overwritten
-                let mode = self.s.m.i32(meeting_mode());
-                let void = self.s.t.void;
-                self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
-                #[cfg(test)]
-                {
-                    self.split_lds_barriers += 1;
+            if uniform_block {
+                if super::group_sync() != 0 {
+                    self.lds_state = next_state;
+                }
+                if emit {
+                    // the two host waves of a console wave meet when an LDS hazard exists:
+                    // what the other half wrote is visible, and what it still reads is not overwritten
+                    let mode = self.s.m.i32(meeting_mode());
+                    let void = self.s.t.void;
+                    self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+                    #[cfg(test)]
+                    {
+                        self.split_lds_barriers += 1;
+                    }
+                }
+            } else {
+                // Inside a divergent block (`!all[b]`), a GroupSync would deadlock if waves diverge,
+                // so emit a fence-only shared-memory barrier (`mode = 8`) on hazards to keep LDS
+                // writes visible without stalling.
+                self.lds_state = LdsHazard::Dirty;
+                if emit {
+                    let mode = self.s.m.i32(8);
+                    let void = self.s.t.void;
+                    self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
                 }
             }
         }
