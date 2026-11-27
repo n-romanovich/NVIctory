@@ -17,7 +17,7 @@
 
 #[cfg(all(windows, feature = "diagnostics"))]
 mod backreads;
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 mod capture;
 #[cfg(windows)]
 mod cardmeter;
@@ -55,6 +55,10 @@ mod host;
 mod indirect;
 #[cfg(windows)]
 mod inplace;
+#[cfg(windows)]
+mod port;
+#[cfg(windows)]
+pub mod port_descriptors;
 pub mod list;
 pub mod object;
 pub mod pipeline;
@@ -90,10 +94,19 @@ mod texback;
 
 #[cfg(windows)]
 pub use host::on_failure;
+/// Pre-initializes the host D3D12 device before title threads start (avoids
+/// triggering the title's 30-second startup watchdog during cold driver init).
 #[cfg(windows)]
-pub use inplace::{title_memory_freeing, title_memory_section, title_memory_view};
+pub fn warmup_host() {
+    let _ = host::host();
+}
+#[cfg(windows)]
+pub use inplace::{
+    title_memory_freeing, title_memory_section, title_memory_section_closed, title_memory_view,
+};
 #[cfg(windows)]
 pub use watch::{
-    title_memory_committed, title_memory_reading, title_memory_remapped, title_memory_remapping, title_memory_written,
-    writing as kernel_will_write,
+    Remapping, title_memory_committed, title_memory_reading, title_memory_reading_range,
+    title_memory_remapped, title_memory_remapping, title_memory_remapping_range,
+    title_memory_written, writing as kernel_will_write,
 };
