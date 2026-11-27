@@ -102,6 +102,34 @@ pub fn run(
     }
     let exe_name = exe.file_name().unwrap_or_default().to_string_lossy();
     show(&exe_name, image.bind_imports(&with_dlls, policy)?);
+    // Renderer port #2 (VICTORY_PORT_DESCRIPTORS=1): the title's stores of
+    // descriptor records tell the layer their slots.
+    #[cfg(windows)]
+    if execute && victory_hle::port_descriptors::on() {
+        use victory_loader::descriptor_sites::{Hooked, SITES, TITLE_MEMCPY, apply, apply_copies};
+        let size = image.info().size_of_image as usize;
+        let marks = victory_hle::port_descriptors::marks_address();
+        // SAFETY: the image stays mapped, nothing of it has run yet, and the
+        // marks are a static.
+        let done = unsafe { apply(image.base(), size, marks, &SITES) };
+        let patched = done.iter().filter(|d| **d == Hooked::Done).count();
+        let hook = victory_hle::port_descriptors::title_copy_hook(image.base() + TITLE_MEMCPY);
+        // SAFETY: same as above; patches the title's descriptor table copy calls and 128B copy.
+        let copy_done = unsafe { apply_copies(image.base(), size, marks, hook) };
+        let copy_patched = copy_done.iter().filter(|d| **d == Hooked::Done).count();
+        println!(
+            "renderer port 2: {patched} of {} descriptor record stores and {copy_patched} of {} copy sites patched",
+            SITES.len(),
+            copy_done.len()
+        );
+        victory_hle::port_descriptors::hooked(image.base(), size, patched + copy_patched);
+    }
+    #[cfg(windows)]
+    if execute {
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        unsafe { victory_loader::resolution::apply_asked(image.base(), size) };
+    }
     if !execute {
         println!("not executing (pass --execute to start the title)");
         return Ok(());
@@ -122,6 +150,8 @@ pub fn run(
     victory_hle::runtime::set_title_dll_loader(Box::new(move |file| {
         late.load(file, show).map_err(|e| format!("{e:#}"))
     }));
+    #[cfg(windows)]
+    victory_hle::warmup_host();
     // SAFETY: imports are bound; from here on we run title code.
     let main = unsafe { Arc::new(image).spawn_main(dlls)? };
     let code = main
@@ -176,7 +206,7 @@ fn watch(base: usize, size: usize) {
                 // SAFETY: four bytes inside the mapped image, checked above.
                 let value = unsafe { ((base + rva) as *const u32).read_volatile() };
                 if *seen != Some(value) {
-                    eprintln!("VIctory: title+{rva:#x} = {value:#x}");
+                    eprintln!("NVIctory: title+{rva:#x} = {value:#x}");
                     *seen = Some(value);
                 }
             }
