@@ -26,25 +26,93 @@ core::arch::global_asm!(
     ".globl victory_copy_guarded",
     ".globl victory_copy_guarded_at",
     ".globl victory_copy_guarded_fault",
+    ".seh_proc victory_copy_guarded",
     "victory_copy_guarded:",
-    // rcx: to, rdx: from, r8: bytes. rsi and rdi are the caller's: kept in
-    // r9 and r10, which are ours to use, so nothing is on the stack.
-    "    mov r9, rsi",
-    "    mov r10, rdi",
+    // rcx: to, rdx: from, r8: bytes. Save non-volatile rsi/rdi with proper SEH unwind metadata.
+    "    push rsi",
+    "    .seh_pushreg rsi",
+    "    push rdi",
+    "    .seh_pushreg rdi",
+    "    .seh_endprologue",
     "    mov rdi, rcx",
     "    mov rsi, rdx",
     "    mov rcx, r8",
     "victory_copy_guarded_at:",
     "    rep movsb",
-    "    mov rsi, r9",
-    "    mov rdi, r10",
+    "    pop rdi",
+    "    pop rsi",
     "    mov eax, 1",
     "    ret",
     "victory_copy_guarded_fault:",
-    "    mov rsi, r9",
-    "    mov rdi, r10",
+    "    pop rdi",
+    "    pop rsi",
     "    xor eax, eax",
     "    ret",
+    ".seh_endproc",
+    ".globl victory_copy_guarded_avx2",
+    ".globl victory_copy_guarded_avx2_head_at",
+    ".globl victory_copy_guarded_avx2_avx_begin",
+    ".globl victory_copy_guarded_avx2_avx_end",
+    ".globl victory_copy_guarded_avx2_tail",
+    ".globl victory_copy_guarded_avx2_tail_at",
+    ".globl victory_copy_guarded_avx2_fault",
+    ".seh_proc victory_copy_guarded_avx2",
+    "victory_copy_guarded_avx2:",
+    // rcx: to, rdx: from, r8: bytes. Save non-volatile rsi/rdi with proper SEH unwind metadata.
+    // Uses regular cached AVX2 stores (vmovdqu) so Write-Back destinations (Shadow.data, read_into)
+    // stay hot in L1/L2/L3 cache without non-temporal eviction or per-call sfence overhead.
+    "    push rsi",
+    "    .seh_pushreg rsi",
+    "    push rdi",
+    "    .seh_pushreg rdi",
+    "    .seh_endprologue",
+    "    mov rdi, rcx",
+    "    mov rsi, rdx",
+    "    mov r11d, edi",
+    "    and r11d, 31",
+    "    jz 1f",
+    "    mov eax, 32",
+    "    sub eax, r11d",
+    "    cmp r8, rax",
+    "    jb victory_copy_guarded_avx2_tail",
+    "    sub r8, rax",
+    "    mov rcx, rax",
+    "victory_copy_guarded_avx2_head_at:",
+    "    rep movsb",
+    "1:",
+    "    cmp r8, 128",
+    "    jb victory_copy_guarded_avx2_tail",
+    "victory_copy_guarded_avx2_avx_begin:",
+    "    vmovdqu ymm0, ymmword ptr [rsi]",
+    "    vmovdqu ymm1, ymmword ptr [rsi + 32]",
+    "    vmovdqu ymm2, ymmword ptr [rsi + 64]",
+    "    vmovdqu ymm3, ymmword ptr [rsi + 96]",
+    "victory_copy_guarded_avx2_avx_end:",
+    "    vmovdqu ymmword ptr [rdi], ymm0",
+    "    vmovdqu ymmword ptr [rdi + 32], ymm1",
+    "    vmovdqu ymmword ptr [rdi + 64], ymm2",
+    "    vmovdqu ymmword ptr [rdi + 96], ymm3",
+    "    add rsi, 128",
+    "    add rdi, 128",
+    "    sub r8, 128",
+    "    cmp r8, 128",
+    "    jae victory_copy_guarded_avx2_avx_begin",
+    "victory_copy_guarded_avx2_tail:",
+    "    mov rcx, r8",
+    "victory_copy_guarded_avx2_tail_at:",
+    "    rep movsb",
+    "    vzeroupper",
+    "    pop rdi",
+    "    pop rsi",
+    "    mov eax, 1",
+    "    ret",
+    "victory_copy_guarded_avx2_fault:",
+    "    vzeroupper",
+    "    pop rdi",
+    "    pop rsi",
+    "    xor eax, eax",
+    "    ret",
+    ".seh_endproc",
 );
 
 #[cfg(target_arch = "x86_64")]
@@ -52,6 +120,13 @@ unsafe extern "C" {
     fn victory_copy_guarded(to: *mut u8, from: *const u8, len: usize) -> u32;
     static victory_copy_guarded_at: u8;
     static victory_copy_guarded_fault: u8;
+    fn victory_copy_guarded_avx2(to: *mut u8, from: *const u8, len: usize) -> u32;
+    static victory_copy_guarded_avx2_head_at: u8;
+    static victory_copy_guarded_avx2_avx_begin: u8;
+    static victory_copy_guarded_avx2_avx_end: u8;
+    static victory_copy_guarded_avx2_tail: u8;
+    static victory_copy_guarded_avx2_tail_at: u8;
+    static victory_copy_guarded_avx2_fault: u8;
 }
 
 /// Whether copies of title memory into host memory are made in place
@@ -141,15 +216,33 @@ fn install() {
         // SAFETY: the system passes the exception being dispatched and the
         // context it will continue with.
         let (r, context) = unsafe { (&*(*info).ExceptionRecord, &mut *(*info).ContextRecord) };
-        // Only at the copy's own instruction.
-        if context.Rip != (&raw const victory_copy_guarded_at) as u64 {
+        let rip = context.Rip;
+        let (next, avx_load) = if rip == (&raw const victory_copy_guarded_at) as u64 {
+            ((&raw const victory_copy_guarded_fault) as u64, false)
+        } else if rip == (&raw const victory_copy_guarded_avx2_head_at) as u64
+            || rip == (&raw const victory_copy_guarded_avx2_tail_at) as u64
+        {
+            ((&raw const victory_copy_guarded_avx2_fault) as u64, false)
+        } else if ((&raw const victory_copy_guarded_avx2_avx_begin) as u64
+            ..(&raw const victory_copy_guarded_avx2_avx_end) as u64)
+            .contains(&rip)
+        {
+            ((&raw const victory_copy_guarded_avx2_tail) as u64, true)
+        } else {
             return EXCEPTION_CONTINUE_SEARCH;
-        }
+        };
         const READ: usize = 0;
         let read = r.NumberParameters >= 1 && r.ExceptionInformation[0] == READ;
         let gone = (r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION || r.ExceptionCode == EXCEPTION_IN_PAGE_ERROR) && read;
-        if gone || r.ExceptionCode == EXCEPTION_GUARD_PAGE {
-            context.Rip = (&raw const victory_copy_guarded_fault) as u64;
+        let guard_read = r.ExceptionCode == EXCEPTION_GUARD_PAGE && read;
+        if gone || guard_read {
+            // PAGE_GUARD is one-shot: never retry via `_tail` after the OS cleared it,
+            // or `rep movsb` would succeed and return 1 instead of 0.
+            context.Rip = if guard_read && avx_load {
+                (&raw const victory_copy_guarded_avx2_fault) as u64
+            } else {
+                next
+            };
             return EXCEPTION_CONTINUE_EXECUTION;
         }
         EXCEPTION_CONTINUE_SEARCH
@@ -164,6 +257,17 @@ fn install() {
 #[cfg(not(target_arch = "x86_64"))]
 fn install() {}
 
+/// Whether AVX2 non-temporal streaming copy is enabled for guarded copies
+/// `>= 128` bytes (`VICTORY_PLAINCOPY_AVX2=0` restores `rep movsb`).
+#[cfg(target_arch = "x86_64")]
+fn use_avx2() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::arch::is_x86_feature_detected!("avx2")
+            && std::env::var_os("VICTORY_PLAINCOPY_AVX2").is_none_or(|v| v != "0")
+    })
+}
+
 /// Copies `len` bytes from `from` to `to` in place; false if a page of the
 /// source was not there (then some of `to` may have been written).
 ///
@@ -172,6 +276,11 @@ fn install() {}
 #[cfg(target_arch = "x86_64")]
 fn guarded(to: *mut u8, from: *const u8, len: usize) -> bool {
     install();
+    if len >= 128 && use_avx2() {
+        // SAFETY: the destination is the caller's to write; a source page that
+        // is not there falls back to byte copy and returns 0 instead of faulting.
+        return unsafe { victory_copy_guarded_avx2(to, from, len) != 0 };
+    }
     // SAFETY: the destination is the caller's to write; a source page that
     // is not there ends the copy with 0 instead of a fault ([`install`]).
     unsafe { victory_copy_guarded(to, from, len) != 0 }
@@ -381,5 +490,70 @@ mod tests {
         }
         // SAFETY: the test's reservation.
         unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn avx2_copy_matches_across_alignments_and_faults_cleanly() {
+        let src_buf: Vec<u8> = (0..9000u32).map(|i| (i * 19 + 7) as u8).collect();
+        let lengths = [0usize, 1, 31, 32, 127, 128, 129, 159, 160, 255, 256, 513, 4096, 8197];
+        for src_off in 0..33usize {
+            for dst_off in 0..33usize {
+                for &len in &lengths {
+                    let mut dst_buf = vec![0xCCu8; dst_off + len + 64];
+                    // SAFETY: src_buf and dst_buf slices are in bounds.
+                    let ok = unsafe {
+                        victory_copy_guarded_avx2(
+                            dst_buf.as_mut_ptr().add(dst_off),
+                            src_buf.as_ptr().add(src_off),
+                            len,
+                        )
+                    };
+                    assert_eq!(ok, 1, "src_off={src_off} dst_off={dst_off} len={len}");
+                    assert_eq!(
+                        &dst_buf[dst_off..dst_off + len],
+                        &src_buf[src_off..src_off + len],
+                        "mismatch src_off={src_off} dst_off={dst_off} len={len}"
+                    );
+                    assert!(
+                        dst_buf[..dst_off].iter().all(|&b| b == 0xCC)
+                            && dst_buf[dst_off + len..].iter().all(|&b| b == 0xCC),
+                        "guard bytes modified dst_off={dst_off} len={len}"
+                    );
+                }
+            }
+        }
+
+        // Test VEH fault recovery in head alignment, AVX2 loop, and tail rep movsb.
+        install();
+        // SAFETY: reserve 2 pages, commit only the first.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), 2 * PAGE, MEM_RESERVE, PAGE_NOACCESS) } as *mut u8;
+        assert!(!base.is_null());
+        // SAFETY: first page committed.
+        assert!(!unsafe { VirtualAlloc(base.cast(), PAGE, MEM_COMMIT, PAGE_READWRITE) }.is_null());
+        // SAFETY: committed slice.
+        let page = unsafe { std::slice::from_raw_parts_mut(base, PAGE) };
+        for (i, b) in page.iter_mut().enumerate() {
+            *b = (i * 11 + 3) as u8;
+        }
+        // Fault in head (few valid bytes before hole with total >= 128), AVX2 loop (~200 valid bytes), and tail.
+        for valid in [7usize, 200, 140] {
+            for dst_align in [0usize, 13] {
+                let mut to = vec![0u8; 512 + dst_align];
+                let len = 300;
+                // SAFETY: `to` is our own buffer, source hits hole after `valid` bytes.
+                let ok = unsafe {
+                    victory_copy_guarded_avx2(to.as_mut_ptr().add(dst_align), base.wrapping_add(PAGE - valid), len)
+                };
+                assert_eq!(ok, 0, "expected fault valid={valid} dst_align={dst_align}");
+                assert_eq!(
+                    &to[dst_align..dst_align + valid],
+                    &page[PAGE - valid..],
+                    "prefix bytes before hole valid={valid} dst_align={dst_align}"
+                );
+                assert!(to[dst_align + valid..].iter().all(|&b| b == 0));
+            }
+        }
+        // SAFETY: release test allocation.
+        unsafe { VirtualFree(base.cast(), 0, MEM_RELEASE) };
     }
 }
