@@ -65,6 +65,11 @@ struct Journal {
     asked: u64,
     /// Page number → the asking that last found it written.
     written: BTreeMap<usize, u64>,
+    /// With `VICTORY_DIRTY_4K` ([`dirty4k`]): page number → the asking of `written` for it, the asking before that
+    /// which had found it written (0: never), and the 4 KiB kernel pages of it that asking found written (bit k: bytes
+    /// `k * 4096..(k + 1) * 4096` of the page). Only where the kernel's write watch answered: a page noted written
+    /// any other way (the guards, our own writes) has no entry, and counts as written whole.
+    sub: BTreeMap<usize, (u64, u64, u16)>,
     /// Room for the kernel's answer.
     found: Vec<usize>,
     /// Page ranges asked ahead for a submission's refreshes ([`ask_ahead`])
@@ -81,6 +86,7 @@ struct Journal {
 static JOURNAL: Mutex<Journal> = Mutex::new(Journal {
     asked: 0,
     written: BTreeMap::new(),
+    sub: BTreeMap::new(),
     found: Vec::new(),
     ahead: Vec::new(),
     ahead_asked: 0,
@@ -287,6 +293,7 @@ pub(crate) fn wrote(at: usize, len: usize) {
     j.ahead_asked = now;
     for page in at / PAGE..at.saturating_add(len).div_ceil(PAGE) {
         j.written.insert(page, now);
+        j.sub.remove(&page);
     }
 }
 
@@ -310,9 +317,11 @@ pub(crate) fn wrote_own(page: usize, others: &[usize]) -> (u64, u64) {
         j.ahead_asked = now;
     }
     let before = j.written.insert(page, now).unwrap_or(0);
+    j.sub.remove(&page);
     for &other in others {
         if other != page {
             j.written.insert(other, now);
+            j.sub.remove(&other);
         }
     }
     (before, now)
@@ -377,10 +386,118 @@ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
     }
     let now = j.ahead_asked;
     for k in 0..count {
-        let page = j.found[k] / PAGE;
-        j.written.insert(page, now);
+        let at = j.found[k];
+        note_kernel(j, at, now);
     }
     true
+}
+
+/// Notes in the journal that the kernel's asking `now` found the 4 KiB page at `at` written: its 64 KiB page as
+/// written at `now`, and with [`dirty4k_kept`] which of its 4 KiB pages the asking found ([`Journal::sub`]).
+fn note_kernel(j: &mut Journal, at: usize, now: u64) {
+    let page = at / PAGE;
+    let before = j.written.insert(page, now).unwrap_or(0);
+    if !dirty4k_kept() {
+        return;
+    }
+    let bit = 1u16 << ((at % PAGE) / KERNEL_PAGE);
+    if before == now {
+        // Found again in the same asking: one more 4 KiB page of it. A page this asking already noted whole (our
+        // own writes under a standing asking) stays whole: it has no entry.
+        if let Some(entry) = j.sub.get_mut(&page)
+            && entry.0 == now
+        {
+            entry.2 |= bit;
+        }
+    } else {
+        j.sub.insert(page, (now, before, bit));
+    }
+}
+
+/// Whether refreshes of write-watched memory copy only the 4 KiB pages written (`VICTORY_DIRTY_4K=1`; off by
+/// default; `alt`: twenty seconds with, twenty without, in turn, each change said in the log).
+///
+/// The journal and the copies keep 64 KiB pages ([`PAGE`]): a page the kernel found written was copied whole, though
+/// the kernel names the 4 KiB pages written. With the switch the journal also keeps, for a page the kernel's write
+/// watch answered, which 4 KiB pages its last asking found and the asking before that which found the page written
+/// ([`subpages`]). A copy that took the page at or after that earlier asking holds every other 4 KiB page as it is now:
+/// a write to one of them after that asking would have been found by an asking between (the kernel's bits are reset
+/// only by an asking, and every asking's finds go in the journal), and that asking would be the earlier one. So it
+/// copies only the pieces found. Pages noted written another way (the guards of view memory, our own writes, the
+/// title's copies at submission) have no entry and are copied whole, as before; so does a copy that took the page
+/// before the earlier asking, or never.
+pub(crate) fn dirty4k() -> bool {
+    match dirty4k_mode() {
+        0 => false,
+        1 => true,
+        _ => {
+            static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+            let on = (EPOCH.get_or_init(std::time::Instant::now).elapsed().as_secs() / 20) % 2 == 1;
+            static LAST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+            if LAST.swap(u8::from(on), std::sync::atomic::Ordering::Relaxed) != u8::from(on) {
+                tracing::info!(
+                    "refreshes of write-watched memory copy only the 4 KiB pages written from now (VICTORY_DIRTY_4K=alt): {}",
+                    if on { "ON" } else { "off, whole 64 KiB pages as usual" }
+                );
+            }
+            on
+        }
+    }
+}
+
+/// `VICTORY_DIRTY_4K`: 0 off, 1 on, 2 in turn.
+fn dirty4k_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_DIRTY_4K").as_deref() {
+        Ok("1") => 1,
+        Ok("alt") => 2,
+        _ => 0,
+    })
+}
+
+/// Whether the journal keeps the 4 KiB pages found ([`Journal::sub`]): with the switch on, and in both phases of
+/// `alt` (the phase without counts what it would have saved).
+pub(crate) fn dirty4k_kept() -> bool {
+    dirty4k_mode() != 0
+}
+
+/// With [`dirty4k_kept`]: the entries of [`Journal::sub`] for the pages of `[start, end)`, in page order, as `(page,
+/// asking, the asking before, 4 KiB pages found)`. Empty without the switch. Read once the refresh's asking is done;
+/// an entry whose asking is not the one the refresh was given for its page (a later asking came between) is not used.
+pub(crate) fn subpages(start: usize, end: usize) -> Vec<(usize, u64, u64, u16)> {
+    if !dirty4k_kept() || start >= end {
+        return Vec::new();
+    }
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    let j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
+    j.sub.range(first..last).map(|(&p, &(asked, before, bits))| (p, asked, before, bits)).collect()
+}
+
+/// Since the start, with `VICTORY_DIRTY_4K`: stale pages a refresh could narrow to their 4 KiB pages, the 4 KiB pages
+/// of them, those narrowed in fact (the switch on), and stale pages copied whole (no entry, or taken too long ago).
+pub(crate) static DIRTY4K: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// Counts a stale page of a refresh ([`DIRTY4K`]): `found`, its 4 KiB pages if it could be narrowed; `narrowed`,
+/// whether it was. Says the counts at each power of two of the pages that could be.
+pub(crate) fn dirty4k_count(found: Option<u16>, narrowed: bool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let Some(bits) = found else {
+        DIRTY4K[3].fetch_add(1, Relaxed);
+        return;
+    };
+    DIRTY4K[1].fetch_add(u64::from(bits.count_ones()), Relaxed);
+    DIRTY4K[2].fetch_add(u64::from(narrowed), Relaxed);
+    let n = DIRTY4K[0].fetch_add(1, Relaxed) + 1;
+    if n.is_power_of_two() {
+        let pieces = DIRTY4K[1].load(Relaxed);
+        tracing::info!(
+            "stale 64 KiB pages of write-watched memory (VICTORY_DIRTY_4K), since the start: {n} could be copied as their {pieces} written 4 KiB pages ({:.1} MB instead of {:.1} MB), {} were; {} copied whole (written another way, or taken too long ago)",
+            pieces as f64 * 4096.0 / 1e6,
+            n as f64 * 65536.0 / 1e6,
+            DIRTY4K[2].load(Relaxed),
+            DIRTY4K[3].load(Relaxed)
+        );
+    }
 }
 
 /// What [`writes`] would say of `[start, end)` from the journal alone, if
@@ -524,8 +641,14 @@ fn writes_as(start: usize, end: usize, guarded: bool, light: u8) -> Option<(u64,
     j.asked += 1;
     let now = j.asked;
     let pages: Vec<usize> = j.found[..count].iter().map(|&at| at / PAGE).chain(guarded).collect();
-    for &page in &pages {
+    // The kernel's finds with their 4 KiB pages; the guards' as whole pages.
+    for k in 0..count {
+        let at = j.found[k];
+        note_kernel(j, at, now);
+    }
+    for &page in &pages[count..] {
         j.written.insert(page, now);
+        j.sub.remove(&page);
     }
     // The light refresh: the guards were asked, and what they found is
     // noted. The blocks they made clean are known by their bits from now
@@ -666,6 +789,10 @@ struct Guards {
     /// others are answered from their notes, which then grow old
     /// ([`note_life`]).
     holes: BTreeSet<usize>,
+    /// Page number -> latest remap epoch recorded when `title_memory_remapped`
+    /// touched that page. Used by copy-back paths to skip overwriting newly
+    /// remapped title memory with stale GPU results.
+    remapped_epoch: BTreeMap<usize, u64>,
 }
 
 /// Whether a block once guarded stays known as view memory while its
@@ -717,6 +844,7 @@ static GUARDS: Mutex<Guards> = Mutex::new(Guards {
     viewed: BTreeSet::new(),
     verified: BTreeMap::new(),
     holes: BTreeSet::new(),
+    remapped_epoch: BTreeMap::new(),
 });
 
 fn guards() -> std::sync::MutexGuard<'static, Guards> {
@@ -1650,10 +1778,23 @@ pub fn writing(at: usize, len: usize) {
 /// 1, the guarded blocks under it are opened and count as written (host
 /// copies of buffers and textures read through tables take them again);
 /// 2, the placed textures picked by index that lie under it are due again;
-/// 4, both also for reads to plain addresses when they have finished.
-/// Unset or `guards`: bit 1 alone. `0`: nothing, counted only (the default
-/// until run 199). `1`: bits 1 and 2. `slots`: bit 2 alone. `all`:
-/// everything.
+/// 4, both also for reads to plain addresses when they have finished;
+/// 8, for reads to plain addresses the textures alone (bit 2's look).
+/// Unset: bits 1, 2 and 8. `guards`: bit 1 alone (the default until
+/// 2026-11-26). `0`: nothing, counted only (the default until run 199).
+/// `1`: bits 1 and 2. `slots`: bit 2 alone. `all`: everything.
+///
+/// Bits 2 and 8 by default (gfx41, the black faces of the opening
+/// cutscene): a read makes the placed textures under it due before it
+/// begins ([`writing`]), and the texture pass of its own thread
+/// (`VICTORY_HEAP_WORKER=1`) uploads them while the read is under way,
+/// from memory that does not hold the bytes yet; nothing asked again once
+/// they were there. Run 345 at the cutscene: 282 slots of placed textures
+/// uploaded before a DirectStorage write into their pages, "left as they
+/// were", and 55,836 reads to plain addresses finished, "counted only".
+/// Only slots uploaded before the bytes landed are made due again
+/// (`HostHeap::texture_slots_page_written`): a slot still waiting for its
+/// first upload takes the bytes that are there by then.
 /// (Bit 1 by default: in every run 10,000 to 50,000 guarded blocks of host
 /// copies lay under such writes and kept the bytes from before; runs 197
 /// and 198 opened them, 9,766 and 10,796 blocks, with nothing worse for
@@ -1665,8 +1806,9 @@ pub(crate) fn page_writes() -> u8 {
         Ok("0") => 0,
         Ok("1") => 3,
         Ok("slots") => 2,
-        Ok("all") => 7,
-        _ => 1,
+        Ok("guards") => 1,
+        Ok("all") => 15,
+        _ => 1 | 2 | 8,
     })
 }
 
@@ -1674,8 +1816,9 @@ pub(crate) fn page_writes() -> u8 {
 /// views that landed at addresses the title has mapped (one for each run
 /// of addresses); their bytes; guarded blocks that lay under them (host
 /// copies that would otherwise keep the bytes from before); reads to
-/// plain addresses that finished.
-pub(crate) static WRITTEN: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+/// plain addresses that finished; of those, the ones passed to the texture
+/// pass (bit 8 or 4 of [`page_writes`]).
+pub(crate) static WRITTEN: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
 /// The bytes of a write the guards do not see are there: title memory
 /// `[at, at + len)`. `pages`: DirectStorage wrote them into physical pages
@@ -1703,7 +1846,13 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
         WRITTEN[1].fetch_add(len as u64, Relaxed);
     } else {
         WRITTEN[3].fetch_add(1, Relaxed);
+        if mode & (4 | 8) == 0 {
+            return;
+        }
+        WRITTEN[4].fetch_add(1, Relaxed);
         if mode & 4 == 0 {
+            // (Bit 8 alone: the placed textures under it, not the guards.)
+            crate::descriptor::host::page_written(at, len);
             return;
         }
     }
@@ -1765,51 +1914,159 @@ pub(crate) fn views_mapped(section: usize, offset: u64, len: usize) {
 /// had asked whether the texture was all mapped and been told yes. Asking
 /// cannot help; not changing the mapping while such a read is under way
 /// does.
-static MAPPING: std::sync::RwLock<()> = std::sync::RwLock::new(());
+/// One lock per 16 MB of addresses (taken modulo [`SHARDS`]), held shared by a
+/// read or copy-back of title memory in place and exclusive by the runtime while
+/// it changes what title memory shows. Multiple locks are always taken in
+/// ascending shard order so readers and writers never deadlock.
+const SHARDS: usize = 256;
+const SHARD_BITS: u32 = 24;
+static MAPPING: [std::sync::RwLock<()>; SHARDS] = [const { std::sync::RwLock::new(()) }; SHARDS];
+static REMAP_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+thread_local! {
+    static REMAPPING_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The current global remap epoch counter.
+pub(crate) fn current_epoch() -> u64 {
+    REMAP_EPOCH.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Returns the sorted, deduplicated shard indices covering `[at, at + len)`.
+/// Returns all shards when `len == 0` or the span covers at least `SHARDS` spans.
+fn shards(at: usize, len: usize) -> Vec<usize> {
+    if len == 0 {
+        return (0..SHARDS).collect();
+    }
+    let first = at >> SHARD_BITS;
+    let last = at.saturating_add(len - 1) >> SHARD_BITS;
+    if last - first + 1 >= SHARDS {
+        return (0..SHARDS).collect();
+    }
+    let mut all: Vec<usize> = (first..=last).map(|s| s % SHARDS).collect();
+    all.sort_unstable();
+    all.dedup();
+    all
+}
 
 /// What the runtime holds while it changes what title memory shows
 /// ([`title_memory_remapping`]).
-pub struct Remapping(#[allow(dead_code)] std::sync::RwLockWriteGuard<'static, ()>, std::time::Instant);
+pub struct Remapping {
+    #[allow(dead_code)]
+    guards: Vec<std::sync::RwLockWriteGuard<'static, ()>>,
+    asked: std::time::Instant,
+    count_metrics: bool,
+}
 
 impl Drop for Remapping {
     fn drop(&mut self) {
-        // From asking for the lock until it is let go (the frame log).
-        crate::framelog::add(crate::framelog::T::RemapUs, self.1.elapsed().as_micros() as u64);
+        REMAPPING_DEPTH.with(|d| d.set(d.get() - 1));
+        if self.count_metrics {
+            crate::framelog::add(crate::framelog::T::RemapUs, self.asked.elapsed().as_micros() as u64);
+        }
     }
 }
 
-/// The runtime is about to map, unmap or move physical pages of title
-/// memory: until what it returns is dropped, no read of title memory in
-/// place is under way and none begins ([`title_memory_reading`]). Taken
-/// around the whole change, the unmapping and the mapping again.
+/// Acquires the remapping lock across all of title memory.
 pub fn title_memory_remapping() -> Remapping {
+    title_memory_remapping_range(0, 0)
+}
+
+/// Acquires the remapping lock only for the 16 MiB shards intersecting
+/// `[at, at + len)` (reentrant on the same thread).
+pub fn title_memory_remapping_range(at: usize, len: usize) -> Remapping {
     let asked = std::time::Instant::now();
-    let held = MAPPING.write().unwrap_or_else(|e| e.into_inner());
+    let depth = REMAPPING_DEPTH.with(|d| {
+        let cur = d.get();
+        d.set(cur + 1);
+        cur
+    });
+    if depth > 0 {
+        return Remapping {
+            guards: Vec::new(),
+            asked,
+            count_metrics: false,
+        };
+    }
+    let held = shards(at, len)
+        .into_iter()
+        .map(|s| MAPPING[s].write().unwrap_or_else(|e| e.into_inner()))
+        .collect();
     crate::framelog::add(crate::framelog::T::Remaps, 1);
     crate::framelog::add(crate::framelog::T::RemapWaitUs, asked.elapsed().as_micros() as u64);
-    Remapping(held, asked)
+    Remapping {
+        guards: held,
+        asked,
+        count_metrics: true,
+    }
 }
 
 /// What a read of title memory in place holds ([`title_memory_reading`]).
-pub struct Reading(#[allow(dead_code)] std::sync::RwLockReadGuard<'static, ()>);
+pub struct Reading(#[allow(dead_code)] Vec<std::sync::RwLockReadGuard<'static, ()>>);
 
-/// For reading title memory in place: until what it returns is dropped,
-/// the runtime changes no mapping, so memory found mapped stays mapped.
-/// Not to be taken twice by one thread, nor held across anything that
-/// maps title memory.
+/// For reading title memory in place across all shards.
 pub fn title_memory_reading() -> Reading {
-    Reading(MAPPING.read().unwrap_or_else(|e| e.into_inner()))
+    title_memory_reading_range(0, 0)
 }
 
-/// [`title_memory_reading`] if it can be had at once: `None` while the
-/// runtime changes a mapping (or waits to), for a caller that has another
-/// way to read and would rather not wait.
+/// For reading title memory in place across the shards intersecting `[at, at + len)`.
+pub fn title_memory_reading_range(at: usize, len: usize) -> Reading {
+    Reading(
+        shards(at, len)
+            .into_iter()
+            .map(|s| MAPPING[s].read().unwrap_or_else(|e| e.into_inner()))
+            .collect(),
+    )
+}
+
+/// [`title_memory_reading`] if it can be had immediately across all shards.
 pub fn title_memory_reading_now() -> Option<Reading> {
-    match MAPPING.try_read() {
-        Ok(guard) => Some(Reading(guard)),
-        Err(std::sync::TryLockError::Poisoned(e)) => Some(Reading(e.into_inner())),
-        Err(std::sync::TryLockError::WouldBlock) => None,
+    title_memory_reading_now_range(0, 0)
+}
+
+/// [`title_memory_reading_range`] if all intersecting shards can be locked immediately.
+pub fn title_memory_reading_now_range(at: usize, len: usize) -> Option<Reading> {
+    let mut guards = Vec::new();
+    for s in shards(at, len) {
+        match MAPPING[s].try_read() {
+            Ok(guard) => guards.push(guard),
+            Err(std::sync::TryLockError::Poisoned(e)) => guards.push(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        }
     }
+    Some(Reading(guards))
+}
+
+/// Whether any 64 KiB page intersecting `[at, at + len)` was remapped after `since_epoch`.
+pub(crate) fn was_remapped_since(at: usize, len: usize, since_epoch: u64) -> bool {
+    if len == 0 {
+        return false;
+    }
+    let first = at / PAGE;
+    let last = at.saturating_add(len).div_ceil(PAGE);
+    let g = guards();
+    g.remapped_epoch
+        .range(first..last)
+        .any(|(_, &epoch)| epoch > since_epoch)
+}
+
+/// Runs `write` to copy GPU bytes back into `[at, at + len)` while holding shared
+/// shard locks on `MAPPING` so concurrent remaps on those shards cannot land
+/// between the remap check and the write. Returns `false` (skipping `writing` and
+/// `write`) if any intersecting page was remapped since `since_epoch`.
+pub(crate) fn write_back_range(
+    at: usize,
+    len: usize,
+    since_epoch: u64,
+    write: impl FnOnce(),
+) -> bool {
+    let _reading = title_memory_reading_range(at, len);
+    if was_remapped_since(at, len, since_epoch) {
+        return false;
+    }
+    writing(at, len);
+    write();
+    true
 }
 
 /// The runtime committed title memory `[at, at + len)` for the title
@@ -1838,6 +2095,8 @@ pub fn title_memory_committed(at: usize, len: usize) {
 /// shows is new and read-write, so it is no longer guarded (nor known
 /// unmapped).
 pub fn title_memory_remapped(at: usize, len: usize) {
+    let _remap = title_memory_remapping_range(at, len);
+    let epoch = REMAP_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
     // Stored pages followed there end (`VICTORY_BACK_READS`): counted only.
     #[cfg(feature = "diagnostics")]
     crate::backreads::remapped(at, len);
@@ -1850,7 +2109,14 @@ pub fn title_memory_remapped(at: usize, len: usize) {
     // And nothing stays in place over it.
     crate::inplace::title_memory_freeing(at, len);
     let mut g = guards();
-    let range = at / BLOCK..at.saturating_add(len).div_ceil(BLOCK);
+    let first_page = at / BLOCK;
+    let last_page = at.saturating_add(len).div_ceil(BLOCK);
+    if len > 0 && last_page > first_page && last_page - first_page <= (1 << 20) {
+        for page in first_page..last_page {
+            g.remapped_epoch.insert(page, epoch);
+        }
+    }
+    let range = first_page..last_page;
     let absent: Vec<usize> = g.absent.range(range.clone()).copied().collect();
     for block in absent {
         g.absent.remove(&block);
@@ -2862,15 +3128,22 @@ mod tests {
 
 #[cfg(test)]
 mod mapping_tests {
-    use super::{title_memory_reading, title_memory_remapping};
+    use super::{
+        SHARDS, current_epoch, shards, title_memory_reading, title_memory_reading_now_range,
+        title_memory_reading_range, title_memory_remapped, title_memory_remapping,
+        title_memory_remapping_range, write_back_range,
+    };
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, mpsc};
     use std::time::Duration;
+
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// A change of mapping waits for a read in place that is under way, and
     /// a read in place waits for a change of mapping.
     #[test]
     fn reads_in_place_and_remappings_wait_for_each_other() {
+        let _alone = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         // A reader holds; the change does not begin until it lets go.
         let changed = Arc::new(AtomicBool::new(false));
         let reading = title_memory_reading();
@@ -2907,5 +3180,65 @@ mod mapping_tests {
         drop(changing);
         reader.join().unwrap();
         assert!(read.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn a_range_takes_the_locks_of_its_spans() {
+        let mb = 1 << 20;
+        assert_eq!(shards(0, 0).len(), SHARDS);
+        assert_eq!(shards(0x1_0000_0000 + 3 * mb, mb), vec![0]);
+        assert_eq!(shards(0x1_0000_0000 + 15 * mb, 2 * mb), vec![0, 1]);
+        assert_eq!(shards(255 << 24, 32 * mb), vec![0, 255]);
+        assert_eq!(shards(0, 256 << 24).len(), SHARDS);
+    }
+
+    #[test]
+    fn a_read_holds_off_changes_of_its_own_addresses_only() {
+        let _alone = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let (here, there) = (0x7_0000_0000 + (40 << 24), 0x7_0000_0000 + (90 << 24));
+        let reading = title_memory_reading_range(here, 64 << 10);
+        let elsewhere = std::thread::spawn(move || drop(title_memory_remapping_range(there, 64 << 10)));
+        elsewhere.join().unwrap();
+        let changed = Arc::new(AtomicBool::new(false));
+        let change = {
+            let changed = changed.clone();
+            std::thread::spawn(move || {
+                let _changing = title_memory_remapping_range(here + (32 << 10), 1);
+                changed.store(true, Ordering::SeqCst);
+            })
+        };
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(!changed.load(Ordering::SeqCst), "the mapping changed under a read in place");
+        drop(reading);
+        change.join().unwrap();
+        let changing = title_memory_remapping_range(here, 1);
+        let (asked, answer) = mpsc::channel();
+        std::thread::spawn(move || {
+            asked
+                .send((
+                    title_memory_reading_now_range(here, 1).is_some(),
+                    title_memory_reading_now_range(there, 1).is_some(),
+                ))
+                .unwrap();
+        });
+        assert_eq!(answer.recv().unwrap(), (false, true));
+        drop(changing);
+    }
+
+    #[test]
+    fn write_back_range_skips_only_remaps_after_snapshot_epoch() {
+        let addr = 0x7_0000_0000 + (12 << 24);
+        let before = current_epoch();
+        let mut ran = false;
+        assert!(write_back_range(addr, 4096, before, || ran = true));
+        assert!(ran);
+        title_memory_remapped(addr, 64 << 10);
+        let mut stale_ran = false;
+        assert!(!write_back_range(addr, 4096, before, || stale_ran = true));
+        assert!(!stale_ran);
+        let after = current_epoch();
+        let mut fresh_ran = false;
+        assert!(write_back_range(addr, 4096, after, || fresh_ran = true));
+        assert!(fresh_ran);
     }
 }
