@@ -3744,7 +3744,7 @@ pub(crate) mod fill_ahead {
     /// A fill is checked against flights that land this many frames after
     /// it at most (flights are settled at 256 lists in the air, and by
     /// every present that waits).
-    const KEEP: u64 = 16;
+    const KEEP: u64 = 4;
 
     /// Fast-path flag indicating whether any 64 KiB block has triggered a hazard.
     static HAS_HAZARDS: AtomicBool = AtomicBool::new(false);
@@ -3829,15 +3829,25 @@ pub(crate) mod fill_ahead {
         }
         COUNT[0].fetch_add(1, Relaxed);
         let frame = crate::frame::current();
+        let end = src.saturating_add(len);
+        let started = super::STARTED.load(Relaxed);
         let mut read = READ.lock().unwrap_or_else(|e| e.into_inner());
         let map = read.get_or_insert_with(HashMap::new);
-        for piece in src / PIECE..=(src + len - 1) / PIECE {
+        for piece in src / PIECE..=(end - 1) / PIECE {
             let p = map.entry(piece).or_default();
             if p.pruned != frame {
                 p.pruned = frame;
                 p.fills.retain(|f| f.2 + KEEP >= frame);
             }
-            p.fills.push((src, src + len, frame, super::STARTED.load(Relaxed)));
+            if let Some(existing) = p
+                .fills
+                .iter_mut()
+                .find(|f| f.0 == src && f.1 == end && f.2 == frame)
+            {
+                existing.3 = existing.3.max(started);
+            } else {
+                p.fills.push((src, end, frame, started));
+            }
         }
     }
 
@@ -9029,8 +9039,8 @@ impl HostList {
                 } else {
                     let shared: std::sync::Arc<[(usize, usize, usize)]> =
                         std::sync::Arc::from(self.items.as_slice());
-                    let chunk = shared.len().div_ceil(4);
-                    let mut jobs: Vec<Box<dyn FnOnce() + Send>> = Vec::with_capacity(4);
+                    let chunk = shared.len().div_ceil(6);
+                    let mut jobs: Vec<Box<dyn FnOnce() + Send>> = Vec::with_capacity(6);
                     for start in (0..shared.len()).step_by(chunk) {
                         let end = (start + chunk).min(shared.len());
                         let part = shared.clone();
