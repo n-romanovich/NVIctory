@@ -295,11 +295,10 @@ fn valid(seen: &Seen) -> Option<(u32, u32)> {
 /// changes a mapping.
 fn trim(shown: &[usize], from: usize, to: usize) -> bool {
     use windows_sys::Win32::System::Memory::VirtualUnlock;
-    // No mapping changes until the addresses have been used.
-    let Some(_still) = crate::watch::title_memory_reading_now() else {
-        return false;
-    };
     for &base in shown {
+        let Some(_still) = crate::watch::title_memory_reading_now_range(base + from, to - from) else {
+            return false;
+        };
         // SAFETY: only the working set changes. Unlocking pages that are
         // not locked fails, as expected, and takes them out of it; an
         // address with nothing mapped fails and does nothing. Each range
