@@ -1,99 +1,83 @@
-# Architecture
+# NVIctory Architecture
 
+NVIctory is a native Windows x64 and Direct3D 12 compatibility layer designed to run Xbox Series X|S titles directly on PC hardware with an emphasis on NVIDIA GeForce RTX GPUs. Because Xbox Series consoles use standard x86-64 CPUs, title code executes natively on the host processor without CPU instruction emulation. NVIctory supplies the console operating system ABI, memory model, audio/input subsystems, D3D12.X graphics translation, and RDNA2-to-DXIL shader compilation.
+
+## High-Level Execution Pipeline
+
+```text
+Title PE32+ Image
+       |
+       v
+[victory-pe & victory-loader]  Image mapping, import binding, thunks, Port 2 store hooks, resolution patch
+       |
+       +---> [victory-hle]     Xbox/GDK ABI, 2 MiB xmem sections, sharded remap locks, file cache, GameInput
+       |
+       +---> [victory-gpu]     D3D12.X command lists, 1M NVIDIA view heap, AVX2 shadow sync, copy queues
+                   |
+                   v
+           [victory-shader]    RDNA2/GFX10 -> structured IR -> Wave64-to-Wave32 lowering -> DXIL 1.6+
+                   |
+                   v
+          [victory-pipeline]   Disk-backed shader cache and generation-tracked D3D12 PSO library
 ```
- user's files (outside repo)             VIctory
- ───────────────────────────             ─────────────────────────────────────────
- game assets ──────────────────────────► victory-pipeline + victory-game
-                                         (victory-formats, victory-shader)
-                                                    │
-                                                    ▼
-                                         cache_dir: converted data
-                                                    │
- game executable ─► victory-loader ────► title code (native x86-64)
-                    prepare, map, bind      │ imports
-                                            ▼
-                                         victory-hle ── host Windows (shared APIs)
-                                            │ D3D12.X
-                                            ▼
-                                         victory-gpu ─► host D3D12
-                                            │ shaders at pipeline creation
-                                            ▼
-                                         victory-shader ◄─► cache_dir
-```
 
-Shaders are translated when the title creates a pipeline, from the bytes it
-passes, wherever it loaded them from (executable, archive, memory).
-Converting them ahead of time from files is only a warm-up.
+## Workspace Crates
 
-## Crates
+| Crate | Core Responsibility | Key Implementation Details |
+|---|---|---|
+| `victory-core` | Configuration and policy | Resolves `victory.toml` relative to the executable or `VICTORY_CONFIG`, validates external storage boundaries |
+| `victory-pe` | PE32+ parsing | Reads headers, sections, import tables, TLS directories, and build identifiers without executing the binary |
+| `victory-loader` | Native loading and patching | Maps sections into host address space, binds console imports to HLE thunks, scans descriptor write sites (`descriptor_sites.rs`), patches display modes (`resolution.rs`) |
+| `victory-hle` | Console OS and memory HLE | Implements Win32/Xbox kernel APIs, `xmem` 2 MiB virtual memory sections, 256-shard 16 MiB remap locks, DirectStorage/synchronous file caching, and XInput/GameInput |
+| `victory-gpu` | Direct3D 12 translation | Translates D3D12.X queues, command lists, indirect dispatches, placed resources, and descriptors to host D3D12; runs async submission, copy queues, and AVX2 memory synchronization |
+| `victory-shader` | Shader translator | Decodes GFX10/RDNA2 ISA, reconstructs structured control flow, optimizes SSA IR, lowers Wave64 programs to NVIDIA Wave32, and emits validated DXIL bitcode |
+| `victory-pipeline` | Caching layer | Persists translated DXIL and compiled host pipeline state objects on disk with generation-safe atomic saves |
+| `victory-formats` | Format and layout tables | Maps console pixel formats, tiled/swizzled texture layouts, and shader container structures |
+| `victory-game` | Profile metadata | Console profile definitions (`series-x` 3840x2160 and `series-s` 1280x720) |
+| `apps/victory` | User-facing binary | CLI commands, hardware RTX self-test (`selftest.rs`), and classic native Win32 launcher (`launcher.rs`) |
 
-| Crate | Role |
-|-------|------|
-| `victory-core` | config, asset-policy guard, logging |
-| `victory-pe` | read-only PE32+ and import-library analysis |
-| `victory-loader` | prepare, map, bind and start the title image |
-| `victory-hle` | console API implementations, host pass-through policy |
-| `victory-gpu` | D3D12.X objects, command lists and GPU memory → host D3D12 |
-| `victory-shader` | Xbox shader containers → host shaders |
-| `victory-formats` | the GPU's texture layouts (sizes, tiling, detiling), audio codecs; planned: BCPack |
-| `victory-pipeline` | converter trait, content-addressed cache |
-| `victory-game` | the title-specific formats, build identities, hooks |
-| `apps/victory` | command-line front end |
-| `xtask` | asset-policy check, git hooks |
-| `tests/fixtures/hle-probe` | a stand-in "title" (our own code) for loader tests |
+## Memory Model and Synchronization
 
-Everything except `victory-game` is platform-level and can be tested with
-any Xbox Series title.
+The fundamental architectural difference between Xbox Series consoles and Windows PCs is unified memory versus discrete CPU RAM and GPU VRAM. Consoles allow the CPU and GPU to read and write the same physical pages directly through aliased virtual mappings. On PC, NVIctory bridges this gap through a multi-layered synchronization architecture:
 
-## Import resolution
+### Virtual Memory and Remapping (`victory-hle/src/modules/xmem.rs`)
 
-For every `dll!function` the title imports, in order:
+- **2 MiB Section Allocation:** Title physical allocations are backed by 2 MiB host sections tracked in a `BTreeMap` with explicit cleanup on close, reducing kernel page-table overhead during streaming.
+- **256-Shard Remap Locks:** Address-space remapping is partitioned across 256 independent 16 MiB lock shards paired with a monotonic `REMAP_EPOCH` counter and per-page epoch stamps, eliminating global stalls when background threads remap streaming assets.
+- **32-Bit Heap Arrangement:** Supports compact 32-bit address arrangement for Renderer Port 1 constant buffers.
 
-1. our implementation in `victory-hle::modules` (always wins);
-2. the host's own function, if `HostPolicy` allows that DLL;
-3. an export of a DLL the title ships beside its executable, mapped like
-   the executable (only DLLs neither of the above serves);
-4. a generated stub that names the import when called (`--unimplemented
-   trap` breaks into the debugger and aborts; `zero` logs once and returns 0).
+### Host Shadow Synchronization (`victory-gpu/src/shadow.rs`, `plaincopy.rs`, `watch.rs`)
 
-`LoadLibrary*` of a console-only DLL we implement (e.g. `xgameruntime.dll`)
-returns a pseudo handle; `GetProcAddress` on it finds our functions.
-`LoadLibrary*` of a title DLL returns its mapped image, mapping it first if
-nothing imports it. By name, as by import, a title gets only host DLLs
-`HostPolicy` passes through, and `GetProcAddress` on one returns our
-override where import binding would.
-`QueryApiImpl` hands out our runtime objects by provider and interface id
-(`victory-hle::modules::xgameruntime` lists the areas); online areas answer
-as an offline console. Game saves are files under `VICTORY_DATA_DIR`.
+- **Write-Watch and Light Refresh:** Tracks dirty title pages via Windows write-watch and per-block guard bits (`VICTORY_LIGHT_REFRESH=1`), avoiding redundant copies of unchanged buffers.
+- **AVX2 Merging and In-Place Copies:** `merge_piece_avx2` uses branch-skipping AVX2 vector scans to merge modified byte runs, while `plaincopy.rs` performs in-place copies with page-fault fallback for unmapped boundaries.
+- **Parallel Deferred Execution:** Command list preparation executes deferred fills (`Step::Fill`) in parallel across worker threads, deduplicates `fill_ahead` upload ranges, and pools `shadow::exact` lookups under `RwLock` with 6-core `shadow::wide` batching.
+- **Dedicated Copy Queues (`VICTORY_QUEUE2=3`):** Offloads shader write readbacks and host-to-GPU uploads onto asynchronous D3D12 copy queues alongside the direct graphics queue.
 
-Title storage is a drive on the console, and titles build paths on that.
-`victory-hle::modules::files` binds every path-taking title import
-(kernel32 and the C/C++ runtime) and rewrites paths on a virtual drive to
-the host folder behind it; persistent local storage is one such drive over
-a folder under `VICTORY_DATA_DIR`. Other paths reach the host unchanged.
+## Descriptor Heap and Renderer Ports
 
-An exe's code reaches its static TLS as slot 0; mapped as a DLL it gets
-another slot, so the loader redirects those loads (`victory-loader::tls`).
-`victory run --execute` installs a crash reporter that names faults as
-`module+rva` and unwinds the faulting thread's stack
-(`victory-loader::crash`).
+Console titles frequently allocate descriptor heaps exceeding 1,000,000 entries and write raw descriptor bytes directly from CPU memory via `memcpy` or inline stores.
 
-`victory census` shows this classification without running anything (it
-does not map title DLLs; `victory run` without `--execute` does).
+| Mechanism | Module | Purpose |
+|---|---|---|
+| NVIDIA 1M Heap Fit | `victory-gpu/src/descriptor/host.rs` | Respects NVIDIA's hardware 1,000,000 CBV/SRV/UAV view heap limit, clamping out-of-range indices safely and recycling dynamic slots immediately after flight completion |
+| Beside-Prepare Sync | `victory-gpu/src/descriptor.rs` | Mirrors title descriptor heap pages on a background worker (`VICTORY_SYNC_BESIDE=1`) concurrently with command-list preparation |
+| Renderer Port 1 | `victory-gpu/src/port.rs` | Routes table constant views directly through a dedicated 32-bit heap arrangement |
+| Renderer Port 2 | `victory-gpu/src/port_descriptors.rs` & `victory-loader/src/descriptor_sites.rs` | Patches title descriptor store sites so CPU descriptor writes notify the host mirror directly without full-page rescans |
 
-## Shaders
+## Shader Compilation Pipeline (`victory-shader`)
 
-`victory_shader::ir::build` turns a native program into SSA, one
-instruction per machine instruction. `victory_shader::structure` then
-removes EXEC: lane masks become per-lane booleans, wave-wide mask tests
-become per-lane branches, and vector instructions keep a guard only where
-a lane can reach them with its EXEC bit clear. `victory_shader::resource`
-traces each descriptor and scalar memory address to the root parameter it
-comes from (table, heap, root descriptor or constant). A descriptor a
-waterfall loop reads from the first lane (`v_readfirstlane_b32`) is traced
-to the per-lane load or choice that gives each lane its own (a mask's
-`v_cndmask_b32`, or an if/else whose arms each set it: traced on the paths
-the lanes take, from structurisation), and accessed with a non-uniform heap
-index in one pass. `victory translate`
-runs every shader it finds (containers, SGD5 files) through these and
-lists what they cannot handle yet.
+Every console shader container passes through five stages before reaching Direct3D 12:
+
+1. **Decoding:** Parses GFX10/RDNA2 machine code, user-data SGPR layouts, resource bindings, and static samplers.
+2. **Control-Flow Structuring (`structure.rs`):** Recovers structured loops, branches, and convergence points required by DXIL.
+3. **IR Construction and Optimization (`ir.rs`):** Builds SSA intermediate representation and runs dead-code elimination, constant folding, and signature interpolation reconciliation (`shader.rs`).
+4. **Wave64-to-Wave32 Lowering (`lower.rs`):** Adapts 64-lane console wavefront assumptions to 32-lane NVIDIA warps while preserving exact LDS, ballot, first-lane, and 2D compute thread-group semantics.
+5. **DXIL Bitcode Emission and Caching:** Emits signed Shader Model 6.6+ DXIL bitcode and stores the result in `victory-pipeline` so subsequent launches skip translation.
+
+For deep technical details on the NVIDIA-specific shader fixes, see [docs/nvidia-rtx-guide.md](nvidia-rtx-guide.md).
+
+## Telemetry and Diagnostics
+
+- **Live Bottleneck Window Tag (`victory-gpu/src/host.rs`):** Continuously classifies the dominant per-frame cost (`[PSO-WARM]`, `[GPU]`, `[CPU-COPY]`, `[CPU-BACK]`, `[CPU-TEX]`, `[CPU-PREP]`, `[OK]`) directly in the window title bar.
+- **Structured Frame Logging (`victory-gpu/src/framelog.rs`):** Emits periodic per-frame breakdowns and machine-readable `BENCH_SUMMARY` JSON records for automated benchmarking and A/B regression analysis.
+- **Diagnostics Feature Flag:** Compiling with `--profile diag --features diagnostics` enables D3D12 Debug Layer hooks, DRED breadcrumbs, frame target captures, and extended timeline profiling without adding overhead to the `perf` release build.
