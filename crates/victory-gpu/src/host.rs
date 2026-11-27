@@ -9000,7 +9000,7 @@ impl HostList {
                 if self.items.is_empty() {
                     return;
                 }
-                let can_parallel = self.items.len() >= 64
+                let can_parallel = self.items.len() >= 32
                     && crate::plaincopy::on()
                     && (self.monotonic_disjoint || {
                         let mut ranges: Vec<(usize, usize)> = self
@@ -9018,19 +9018,23 @@ impl HostList {
                         copy_fill(dst as *mut u8, src as *const u8, len);
                     }
                 } else {
-                    let chunk = self.items.len().div_ceil(4);
-                    std::thread::scope(|s| {
-                        for part in self.items.chunks(chunk) {
-                            s.spawn(move || {
-                                #[cfg(feature = "diagnostics")]
-                                let _reads_as =
-                                    crate::backreads::reading_as(crate::backreads::TITLE_COPY, 0);
-                                for &(dst, src, len) in part {
-                                    copy_fill(dst as *mut u8, src as *const u8, len);
-                                }
-                            });
-                        }
-                    });
+                    let shared: std::sync::Arc<[(usize, usize, usize)]> =
+                        std::sync::Arc::from(self.items.as_slice());
+                    let chunk = shared.len().div_ceil(4);
+                    let mut jobs: Vec<Box<dyn FnOnce() + Send>> = Vec::with_capacity(4);
+                    for start in (0..shared.len()).step_by(chunk) {
+                        let end = (start + chunk).min(shared.len());
+                        let part = shared.clone();
+                        jobs.push(Box::new(move || {
+                            #[cfg(feature = "diagnostics")]
+                            let _reads_as =
+                                crate::backreads::reading_as(crate::backreads::TITLE_COPY, 0);
+                            for &(dst, src, len) in &part[start..end] {
+                                copy_fill(dst as *mut u8, src as *const u8, len);
+                            }
+                        }));
+                    }
+                    crate::shadow::wide_run(jobs);
                 }
                 self.items.clear();
                 self.min_src = usize::MAX;
