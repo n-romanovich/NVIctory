@@ -587,6 +587,10 @@ pub(crate) fn pipeline(
     Ok(pso)
 }
 
+/// One save at a time: serialising and publishing must not interleave, or an
+/// older snapshot could overwrite a newer one.
+static SAVING: Mutex<()> = Mutex::new(());
+
 /// Writes the library and the early list if pipelines were added since the
 /// last save and `SAVE_EVERY` has passed (or `now`).
 pub(crate) fn save(now: bool) {
@@ -600,21 +604,27 @@ pub(crate) fn save(now: bool) {
         }
         *last = Some(std::time::Instant::now());
     }
+    let _saving = SAVING.lock().unwrap_or_else(|e| e.into_inner());
     if let Err(e) = std::fs::create_dir_all(dir) {
         tracing::warn!(error = %e, "host pipeline library not saved");
         return;
     }
     let tmp = dir.join(LIBRARY_FILE).with_extension("tmp");
-    // The bytes of the library written to `tmp`; 0 when no pipeline was
-    // added: the library on disk is then what it was, and only the early
-    // list is written (a title pipeline first drawn with wrote all 1,352 MB
-    // of the library again: run 60's second save).
+    let (used_changed, used_generation, used) = {
+        let mut u = used();
+        let set = u.get_or_insert_with(HashSet::new);
+        (
+            USED_CHANGED.load(Ordering::Acquire),
+            USED_GENERATION.load(Ordering::Acquire),
+            set.iter().cloned().collect::<Vec<String>>(),
+        )
+    };
     let bytes = {
         let _all = one_call();
         // No store between asking the size and writing; loads go on.
         let _alone = library.saving.write().unwrap_or_else(|e| e.into_inner());
         let added = library.added.load(Ordering::Relaxed);
-        if !USED_CHANGED.swap(false, Ordering::Relaxed) && added == 0 {
+        if !used_changed && added == 0 {
             return;
         }
         if added == 0 {
@@ -633,7 +643,6 @@ pub(crate) fn save(now: bool) {
             size
         }
     };
-    let used: Vec<String> = USED.lock().unwrap_or_else(|e| e.into_inner()).iter().flatten().cloned().collect();
     let library_written = if bytes > 0 { replace_library(dir, &tmp) } else { Ok(()) };
     if bytes > 0 && library_written.is_ok() {
         // In place unless the system refused and the new one waits beside it.
@@ -649,8 +658,16 @@ pub(crate) fn save(now: bool) {
             )
         });
     }
-    let written = library_written
-        .and_then(|()| write_atomically(&dir.join(EARLY_FILE), used.join("\n").as_bytes()));
+    let written = library_written.and_then(|()| {
+        if used_changed {
+            write_atomically(&dir.join(EARLY_FILE), used.join("\n").as_bytes())?;
+            let _u = USED.lock().unwrap_or_else(|e| e.into_inner());
+            if USED_GENERATION.load(Ordering::Acquire) == used_generation {
+                USED_CHANGED.store(false, Ordering::Release);
+            }
+        }
+        Ok(())
+    });
     match written {
         Ok(()) => tracing::info!(
             bytes,
@@ -704,6 +721,7 @@ fn write_atomically(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()>
 /// Title pipeline keys requested by draws or dispatches (this run and the last).
 static USED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 static USED_CHANGED: AtomicBool = AtomicBool::new(false);
+static USED_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 fn used() -> std::sync::MutexGuard<'static, Option<HashSet<String>>> {
     let mut used = USED.lock().unwrap_or_else(|e| e.into_inner());
@@ -729,7 +747,8 @@ pub(crate) fn note_used(key: &str) {
     let mut used = used();
     let set = used.get_or_insert_with(HashSet::new);
     if set.len() < EARLY_MAX && set.insert(key.to_owned()) {
-        USED_CHANGED.store(true, Ordering::Relaxed);
+        USED_GENERATION.fetch_add(1, Ordering::Release);
+        USED_CHANGED.store(true, Ordering::Release);
     }
 }
 
