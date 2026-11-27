@@ -3796,14 +3796,18 @@ pub(crate) mod fill_ahead {
         (first..=last).any(|b| blocks.contains(&b))
     }
 
-    /// Marks `[from, to)` 64 KiB blocks as hazardous, returning `true` if at
-    /// least one newly-marked block was added.
+    /// Marks `[from, to)` expanded outward to 1 MiB windows as hazardous so
+    /// neighbouring 64 KiB skinning/hair blocks wait immediately without a
+    /// per-block glitch frame, returning `true` if any new block was added.
     pub(crate) fn mark_hazardous(from: usize, to: usize) -> bool {
         if from >= to {
             return false;
         }
-        let first = from / PIECE;
-        let last = to.saturating_sub(1) / PIECE;
+        const WINDOW: usize = 1 << 20;
+        let w_from = from & !(WINDOW - 1);
+        let w_to = to.saturating_add(WINDOW - 1) & !(WINDOW - 1);
+        let first = w_from / PIECE;
+        let last = w_to.saturating_sub(1) / PIECE;
         let mut added = false;
         {
             let mut blocks = HAZARD_BLOCKS.write().unwrap_or_else(|e| e.into_inner());
@@ -8548,13 +8552,18 @@ impl HostList {
     /// what the first did).
     pub(crate) fn fill_scratch(&self, src: *const u8, len: u64) -> Option<u64> {
         let key = (src as usize, len as usize);
-        let found = self.deferred().filled.get(&key).copied();
-        if let Some(gpu) = found {
+        if let Some(gpu) = self.deferred().filled.get(&key).copied() {
             return Some(gpu);
         }
         let (gpu, to) = self.scratch(len)?;
-        self.defer_fill(to, src, len as usize);
-        self.deferred().filled.insert(key, gpu);
+        let mut deferred = self.deferred();
+        if let Some(existing) = deferred.filled.get(&key).copied() {
+            return Some(existing);
+        }
+        deferred
+            .copies
+            .push(Step::Fill(to as usize, src as usize, len as usize));
+        deferred.filled.insert(key, gpu);
         Some(gpu)
     }
 
