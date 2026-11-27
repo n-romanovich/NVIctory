@@ -67,6 +67,7 @@ fn build() -> [u8; 32] {
             None
         }
     });
+    victory_shader::emit::set_host_raw_structured(true);
     let mut h = blake3::Hasher::new();
     h.update(b"victory shader cache key 2\0");
     if let Some(exe) = exe {
