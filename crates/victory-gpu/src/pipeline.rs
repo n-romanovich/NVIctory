@@ -832,6 +832,12 @@ pub(crate) fn trim_library() {
     library::trim();
 }
 
+/// Flushes newly compiled host pipelines to the disk library immediately.
+#[cfg(windows)]
+pub(crate) fn save_library() {
+    library::save(true);
+}
+
 /// The pipeline library's part of the report when the host device is
 /// removed (`library::removal_note`).
 #[cfg(windows)]
