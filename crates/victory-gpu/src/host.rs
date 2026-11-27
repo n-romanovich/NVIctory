@@ -10482,7 +10482,23 @@ impl Meter {
             self.caption = Some(buffer);
         }
         let Some(caption) = &self.caption else { return };
-        let text = format!(" | NVIctory {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame");
+        let making = crate::pipeline::making();
+        let tag = if making > 0 && ms > 80.0 {
+            "PSO-WARM"
+        } else if gpu >= cpu && gpu >= back_ms && gpu > 12.0 {
+            "GPU"
+        } else if copy_ms >= back_ms && copy_ms >= texture_ms && copy_ms > 15.0 {
+            "CPU-COPY"
+        } else if back_ms > 15.0 {
+            "CPU-BACK"
+        } else if texture_ms > 15.0 {
+            "CPU-TEX"
+        } else if cpu > 15.0 {
+            "CPU-PREP"
+        } else {
+            "OK"
+        };
+        let text = format!(" | NVIctory {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame [{tag}]");
         let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
         text.push(0);
         // Setting the text waits for the window's thread (a title thread,
