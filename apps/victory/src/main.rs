@@ -5,7 +5,9 @@
 
 mod census;
 mod inspect;
+mod launcher;
 mod run;
+mod selftest;
 mod shader;
 mod translate;
 
@@ -18,11 +20,11 @@ use clap::{Parser, Subcommand, ValueEnum};
 #[command(
     name = "victory",
     version,
-    about = "Run an Xbox Series title natively on Windows"
+    about = "NVIctory — Run an Xbox Series title natively on Windows (NVIDIA RTX fork)"
 )]
 struct Cli {
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 #[derive(Subcommand)]
@@ -114,6 +116,10 @@ enum Command {
     },
     /// Show the resolved configuration and check it.
     Config,
+    /// Run quick NVIDIA RTX / D3D12 hardware self-tests (including 2D warp 32x2 oracle).
+    Selftest,
+    /// Open the native Windows settings & launch dialog (default when run with no arguments).
+    Launcher,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -136,7 +142,10 @@ fn main() -> Result<()> {
         return Ok(());
     }
     let cli = Cli::parse();
-    match cli.command {
+    let Some(command) = cli.command else {
+        return launcher::run();
+    };
+    match command {
         Command::Inspect {
             file,
             imports,
@@ -162,11 +171,11 @@ fn main() -> Result<()> {
             warm,
         } => {
             // `VICTORY_VIEW_LIMIT=<null slot>`: translate as on a host whose view heap is capped
-            if let Some(n) = std::env::var("VICTORY_VIEW_LIMIT").ok().and_then(|v| v.parse().ok()) {
+            if let Some(n) = std::env::var("VICTORY_VIEW_LIMIT").ok().and_then(|v| v.trim().parse().ok()) {
                 victory_shader::emit::set_view_heap_limit(n);
             }
             // `VICTORY_HOST_WAVE=32`: translate as for a GPU whose waves are at most 32 lanes
-            if let Some(n) = std::env::var("VICTORY_HOST_WAVE").ok().and_then(|v| v.parse().ok()) {
+            if let Some(n) = std::env::var("VICTORY_HOST_WAVE").ok().and_then(|v| v.trim().parse().ok()) {
                 victory_shader::emit::set_host_max_wave(n);
             }
             if let Some(file) = warm {
@@ -183,6 +192,8 @@ fn main() -> Result<()> {
             title_args: _,
         } => run::run(&exe, unimplemented, strict, execute, console),
         Command::Config => show_config(),
+        Command::Selftest => selftest::run(),
+        Command::Launcher => launcher::run(),
     }
 }
 
