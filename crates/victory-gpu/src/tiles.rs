@@ -98,14 +98,13 @@ fn small_when_full_mb() -> u64 {
 /// megabyte.
 const SMALL_TILES: u32 = 16;
 
-/// Whether textures are made this way: the switch
-/// (`VICTORY_LEVELS_ON_DEMAND=1`; off by default), and a card that reads
+/// Whether textures are made this way: on by default for a card that reads
 /// zeros from, and drops writes to, levels without memory (tiled resources
-/// tier 2).
+/// tier 2), unless disabled via `VICTORY_LEVELS_ON_DEMAND=0`.
 pub(crate) fn wanted() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        if !std::env::var_os("VICTORY_LEVELS_ON_DEMAND").is_some_and(|v| v == "1") {
+        if std::env::var_os("VICTORY_LEVELS_ON_DEMAND").is_some_and(|v| v == "0") {
             return false;
         }
         let Some(host) = host() else {
