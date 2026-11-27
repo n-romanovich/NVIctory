@@ -1,12 +1,46 @@
+#![cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 //! Presented frames written to PNG files, to see what reaches the screen:
 //! with `VICTORY_CAPTURE=<folder>`, every frame whose number is a power of
 //! two (the frames the log reports) is saved as `frame-<n>.png`, at half
-//! size. Only in builds with diagnostics.
+//! size. Also supports deterministic benchmark shot capture via `VICTORY_BENCH_SHOT_DIR`.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
+
+static BENCH_SHOT_PENDING: Mutex<Option<String>> = Mutex::new(None);
+static BENCH_SHOT_TAKEN: AtomicBool = AtomicBool::new(false);
+
+fn bench_shot_dir() -> Option<&'static PathBuf> {
+    static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+    DIR.get_or_init(|| {
+        let p = PathBuf::from(std::env::var_os("VICTORY_BENCH_SHOT_DIR")?);
+        let _ = std::fs::create_dir_all(&p);
+        Some(p)
+    })
+    .as_ref()
+}
+
+pub(crate) fn arm_bench_shot(name: impl Into<String>) {
+    if bench_shot_dir().is_some() {
+        *BENCH_SHOT_PENDING.lock().unwrap_or_else(|e| e.into_inner()) = Some(name.into());
+    }
+}
+
+pub(crate) fn bench_shot_wanted() -> bool {
+    bench_shot_dir().is_some()
+        && BENCH_SHOT_PENDING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+}
+
+pub(crate) fn take_bench_shot_taken() -> bool {
+    BENCH_SHOT_TAKEN.swap(false, Ordering::Relaxed)
+}
 
 /// The folder frames go to, if capturing.
 pub(crate) fn folder() -> Option<&'static PathBuf> {
@@ -185,12 +219,34 @@ pub(crate) fn wanted(n: u64) -> bool {
 
 /// Saves 8-bit RGBA or BGRA rows (`pitch` bytes apart) as frame `n`.
 pub(crate) fn save(n: u64, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8]) {
-    save_as(&format!("frame-{n}"), width, height, pitch, bgra, rows);
+    let bench_name = BENCH_SHOT_PENDING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    if let (Some(name), Some(dir)) = (bench_name, bench_shot_dir()) {
+        save_to_dir(dir, &name, width, height, pitch, bgra, rows);
+        BENCH_SHOT_TAKEN.store(true, Ordering::Relaxed);
+    }
+    if folder().is_some() {
+        save_as(&format!("frame-{n}"), width, height, pitch, bgra, rows);
+    }
 }
 
 /// Saves 8-bit RGBA or BGRA rows as `<name>.png`, at half size.
 fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8]) {
     let Some(folder) = folder() else { return };
+    save_to_dir(folder, name, width, height, pitch, bgra, rows);
+}
+
+fn save_to_dir(
+    folder: &Path,
+    name: &str,
+    width: u32,
+    height: u32,
+    pitch: usize,
+    bgra: bool,
+    rows: &[u8],
+) {
     let (w, h) = ((width / 2).max(1), (height / 2).max(1));
     // Filter byte 0 per row, then RGB of every other pixel of every other row.
     let mut raw = Vec::with_capacity((w as usize * 3 + 1) * h as usize);
