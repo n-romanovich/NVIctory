@@ -38,8 +38,8 @@
 //! memory module of the layer knows and this one does not ask yet.
 //!
 //! shortcut: a copy that is numbered is kept for the rest of the run, and
-//! there are at most [`COPIES`] of them (4 MiB windows mostly: 4 GiB at
-//! most). Every dispatch of such a shader brings all numbered copies up to
+//! each view heap grows its descriptor run as more copies are needed.
+//! Every dispatch of such a shader brings its addressable copies up to
 //! date and, if it can store, declares all of them written (the bytes are
 //! compared on the CPU afterwards, as for any unordered access view): a
 //! dirty-page mask written by the shader would bound both.
@@ -54,9 +54,8 @@ use crate::descriptor::host::HostHeap;
 use crate::host::{HostList, host};
 use crate::shadow::Shadow;
 
-/// Copies that can be numbered (the run of heap slots is one longer). A
-/// listed frame of the opening cutscene names about 50 windows.
-const COPIES: u32 = 1023;
+/// Initial reserved slot count for the raw-memory descriptor run (one null slot + copies).
+const FIRST_RAW_PAGE_SLOTS: u32 = 1024;
 /// A window of memory outside buffers (`shadow.rs`).
 const CELL: u64 = 4 << 20;
 /// A directory page.
@@ -68,9 +67,12 @@ struct Memory {
     faults: (ID3D12Resource, *mut u32, u64),
     /// Copy `n` is `copies[n - 1]`.
     copies: Vec<Arc<Shadow>>,
-    /// Per host view heap (by address): the first slot of its run, and how
-    /// many copies have their view there.
-    heaps: HashMap<usize, (u32, u32)>,
+    /// Shadow IDs are unique for the lifetime of a backing, including after
+    /// the guest reuses its address.
+    numbers: HashMap<u64, usize>,
+    /// Per host view heap (by address): (first slot, reserved slots, populated copies).
+    /// Older reservations remain valid for earlier lists until the heap is destroyed.
+    heaps: HashMap<usize, (u32, u32, u32)>,
     /// The frame the faults were last read in.
     frame: u64,
     /// Pages asked for this frame that are not the title's memory.
@@ -89,6 +91,9 @@ pub(crate) struct Ready {
     pub(crate) faults: u64,
     /// The view heap slot of the null view; copy `n`'s view is `n` further.
     pub(crate) base: u32,
+    /// Last copy number prepared for this bind. Other recording threads can
+    /// subsequently add mappings to the same directory.
+    pub(crate) count: u32,
 }
 
 impl Memory {
@@ -108,6 +113,7 @@ impl Memory {
             directory: make(u64::from(MEMORY_PAGES) * 2, "directory")?,
             faults: make(u64::from(MEMORY_FAULTS), "faults")?,
             copies: Vec::new(),
+            numbers: HashMap::new(),
             heaps: HashMap::new(),
             frame: u64::MAX,
             refused: Default::default(),
@@ -152,11 +158,20 @@ impl Memory {
         if flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 {
             return;
         }
-        let n = match self.copies.iter().position(|c| Arc::ptr_eq(c, &shadow)) {
+        let n = match self.numbers.get(&shadow.id()).copied() {
             Some(n) => n,
-            None if self.copies.len() < COPIES as usize => {
+            None => {
+                // The directory stores a one-based u32 slot; zero is the null view.
+                if u32::try_from(self.copies.len())
+                    .ok()
+                    .and_then(|c| c.checked_add(1))
+                    .is_none()
+                {
+                    return;
+                }
+                let n = self.copies.len();
+                self.numbers.insert(shadow.id(), n);
                 self.copies.push(shadow.clone());
-                let n = self.copies.len() - 1;
                 // Every page the copy holds whole, not only the one asked
                 // for: a structure is more than 64 KiB.
                 // shortcut: a page of a title buffer inside this one that
@@ -176,13 +191,6 @@ impl Memory {
                     at += PAGE;
                 }
                 n
-            }
-            None => {
-                static ONCE: std::sync::Once = std::sync::Once::new();
-                ONCE.call_once(|| {
-                    tracing::warn!(COPIES, "title memory by address: no number left for another copy; its pages read zeros")
-                });
-                return;
             }
         };
         let offset = shadow.offset_in(start).unwrap_or(0);
@@ -276,20 +284,32 @@ pub(crate) fn ready(
         }
     }
     let key = std::ptr::from_ref(heap) as usize;
-    let (base, made) = match m.heaps.get(&key) {
-        Some(&run) => run,
-        None => {
-            // Held for the heap's life: not given back with a list's slots.
-            let base = heap.dynamic(COPIES + 1)?;
+    let requested = u32::try_from(m.copies.len()).ok()?;
+    let (base, slots, count, made) = plan_run(
+        m.heaps.get(&key).copied(),
+        requested,
+        heap.dynamic_capacity(),
+        |want| {
+            let base = heap.dynamic(want)?;
             heap.null_raw_uav_at(base);
-            (base, 0)
-        }
-    };
-    for (n, shadow) in m.copies.iter().enumerate().skip(made as usize) {
+            Some(base)
+        },
+    )?;
+    if count < requested {
+        static WARN: std::sync::Once = std::sync::Once::new();
+        WARN.call_once(|| {
+            tracing::warn!(
+                requested,
+                count,
+                "raw memory bindings are limited by the available descriptor heap"
+            )
+        });
+    }
+    for (n, shadow) in m.copies[..count as usize].iter().enumerate().skip(made as usize) {
         let (_, len) = shadow.span();
         heap.raw_uav_at(base + 1 + n as u32, &shadow.buffer, 0, len);
     }
-    m.heaps.insert(key, (base, m.copies.len() as u32));
+    m.heaps.insert(key, (base, slots, made.max(count)));
     // Once per list, and for copies numbered since: the builder alone
     // dispatches hundreds of times a frame.
     // shortcut: a copy another list numbers meanwhile is brought up to date
@@ -298,7 +318,7 @@ pub(crate) fn ready(
     const WRITE: usize = usize::MAX - 0x6e;
     let first_read = list.first_use(READ);
     let first_write = writes && list.first_use(WRITE);
-    for (n, shadow) in m.copies.iter().enumerate() {
+    for (n, shadow) in m.copies[..count as usize].iter().enumerate() {
         let (start, len) = shadow.span();
         if first_read || n >= numbered {
             shadow.refresh(list, start, len);
@@ -315,5 +335,90 @@ pub(crate) fn ready(
         directory: m.directory.2,
         faults: m.faults.2,
         base,
+        count,
     })
+}
+
+/// Forgets the run of title-memory views kept for host view heap `heap`
+/// (`Memory::heaps`, by address), when the title releases its heap. A heap
+/// made later at the same address found the old run: its null view and the
+/// copies' views were never written there, and the run's first slot could
+/// lie among the new heap's title slots or past its end, so shaders reading
+/// through raw addresses indexed views that were not theirs. (Fork pull
+/// request #589, AscilCH.)
+pub(crate) fn forget_heap(heap: &HostHeap) {
+    let key = std::ptr::from_ref(heap) as usize;
+    if let Some(m) = MEMORY.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        m.heaps.remove(&key);
+    }
+}
+
+/// Whether a run of title-memory views is kept for the host view heap at
+/// address `key` (tests).
+#[cfg(test)]
+pub(crate) fn has_run(key: usize) -> bool {
+    MEMORY.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|m| m.heaps.contains_key(&key))
+}
+
+/// Reserves or grows the raw-memory descriptor run geometrically so older
+/// recorded command lists keep their original `(base, count)` until heap drop.
+fn plan_run(
+    current: Option<(u32, u32, u32)>,
+    requested: u32,
+    capacity: u32,
+    mut reserve: impl FnMut(u32) -> Option<u32>,
+) -> Option<(u32, u32, u32, u32)> {
+    let needed = requested.saturating_add(1);
+    let (mut base, mut slots, mut made) = current.unwrap_or((0, 0, 0));
+    if (slots == 0 || needed > slots) && slots < capacity {
+        let want = needed
+            .checked_next_power_of_two()
+            .unwrap_or(u32::MAX)
+            .max(FIRST_RAW_PAGE_SLOTS)
+            .min(capacity);
+        let grown = reserve(want).map(|b| (b, want)).or_else(|| {
+            let small = needed.min(FIRST_RAW_PAGE_SLOTS).min(capacity);
+            if slots > 0 || small == 0 || small >= want {
+                return None;
+            }
+            reserve(small).map(|b| (b, small))
+        });
+        if let Some((new_base, new_slots)) = grown {
+            if slots > 0 {
+                tracing::info!(previous = slots, slots = new_slots, "grew raw memory descriptor run");
+            }
+            (base, slots, made) = (new_base, new_slots, 0);
+        }
+    }
+    if slots == 0 {
+        return None;
+    }
+    let count = requested.min(slots - 1);
+    Some((base, slots, count, made))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn raw_memory_runs_grow_geometrically_past_initial_1023_copies() {
+        let mut cursor = 10u32;
+        let cap = 8192u32;
+        let mut alloc = |n: u32| {
+            let b = cursor;
+            cursor += n;
+            Some(b)
+        };
+        let r1 = plan_run(None, 50, cap, &mut alloc).unwrap();
+        assert_eq!(r1, (10, 1024, 50, 0));
+        let r2 = plan_run(Some((10, 1024, 50)), 1023, cap, &mut alloc).unwrap();
+        assert_eq!(r2, (10, 1024, 1023, 50));
+        // Copy 1024 triggers a fresh 2048-slot reservation while keeping earlier runs intact.
+        let r3 = plan_run(Some((10, 1024, 1023)), 1024, cap, &mut alloc).unwrap();
+        assert_eq!(r3, (10 + 1024, 2048, 1024, 0));
+        // If growth cannot reserve, caller clamps count to the previous run's slots - 1.
+        let r4 = plan_run(Some((10, 1024, 1023)), 1500, cap, |_| None).unwrap();
+        assert_eq!(r4, (10, 1024, 1023, 1023));
+    }
 }
