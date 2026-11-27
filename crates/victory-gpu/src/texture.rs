@@ -582,27 +582,94 @@ pub(crate) fn let_go_idle() {
 }
 
 /// Textures the host GPU wrote by a copy or resolve: their contents are on
-/// the host, not in title memory, which stays as it was.
-static HOST_WRITTEN: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
+/// the host, not in title memory, which stays as it was, until the title
+/// writes its watched or committed memory.
+#[derive(Clone, Copy)]
+struct HostWrittenState {
+    seq: u64,
+    memory: *const u8,
+    size: usize,
+    asked: Option<u64>,
+    hash: Option<blake3::Hash>,
+}
 
-/// A host copy or resolve writes `resource`.
-pub(crate) fn host_written(resource: This) {
-    let new = {
-        let mut set = HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
-        set.get_or_insert_with(Default::default).insert(resource as usize)
-    };
-    // Diagnostics (run 177): where its title memory is, for placed views
-    // the title reads that memory through ([`placed_in_host_written`]).
-    if new && let Some((at, desc)) = crate::resource::texture_memory(resource) {
+// SAFETY: `memory` is only inspected when tracked by `watch` or committed.
+unsafe impl Send for HostWrittenState {}
+
+static HOST_WRITTEN: Mutex<Option<HashMap<usize, HostWrittenState>>> = Mutex::new(None);
+static HOST_WRITTEN_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn snapshot_host_written(memory: *const u8, size: usize) -> (Option<u64>, Option<blake3::Hash>) {
+    if size == 0 || memory.is_null() {
+        return (None, None);
+    }
+    let start = memory as usize;
+    if let Some((asked, _)) = crate::watch::writes(start, start.saturating_add(size), true) {
+        return (Some(asked), None);
+    }
+    if committed(memory, size) {
+        let hash = with_read(size, |buf| {
+            crate::host::read_into(memory, buf).then(|| blake3::hash(buf))
+        });
+        return (None, hash);
+    }
+    (None, None)
+}
+
+fn mark_host_written(resource: This) -> Option<(*const u8, usize, u64)> {
+    let mem = crate::resource::texture_memory(resource).and_then(|(at, desc)| {
         // SAFETY: 56 bytes in the description's layout.
         let words = unsafe { std::ptr::from_ref(&desc).cast::<[u32; 14]>().read_unaligned() };
         let bytes = crate::resource::placed_bytes(&words).unwrap_or(0);
-        if !at.is_null() && bytes > 0 {
-            HOST_WRITTEN_AT
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(at as u64, (bytes, words[4], words[6], words[7], words[8], resource as usize));
-        }
+        (!at.is_null() && bytes > 0).then_some((at, bytes, words))
+    });
+    let (memory, size) = mem.map_or((std::ptr::null(), 0), |(at, bytes, _)| (at, bytes as usize));
+    let (asked, hash) = snapshot_host_written(memory, size);
+    let seq = HOST_WRITTEN_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let new = {
+        let mut map = HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+        map.get_or_insert_with(Default::default)
+            .insert(
+                resource as usize,
+                HostWrittenState {
+                    seq,
+                    memory,
+                    size,
+                    asked,
+                    hash,
+                },
+            )
+            .is_none()
+    };
+    // Diagnostics (run 177): where its title memory is, for placed views
+    // the title reads that memory through ([`placed_in_host_written`]).
+    if new && let Some((at, bytes, words)) = mem {
+        HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner()).insert(
+            at as u64,
+            (bytes, words[4], words[6], words[7], words[8], resource as usize),
+        );
+    }
+    (size > 0).then_some((memory, size, seq))
+}
+
+fn refresh_host_written(key: usize, memory: *const u8, size: usize, seq: u64) {
+    let (asked, hash) = snapshot_host_written(memory, size);
+    let mut map = HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(entry) = map.as_mut().and_then(|m| m.get_mut(&key))
+        && entry.seq == seq
+    {
+        entry.asked = asked;
+        entry.hash = hash;
+    }
+}
+
+/// A host copy or resolve on `list` writes `resource`: refreshes the title
+/// write baseline at submission so subsequent title writes invalidate it.
+pub(crate) fn host_writes(list: &HostList, resource: This) {
+    if let Some((memory, size, seq)) = mark_host_written(resource) {
+        let key = resource as usize;
+        let addr = memory as usize;
+        list.defer_host(move || refresh_host_written(key, addr as *const u8, size, seq));
     }
 }
 
@@ -614,7 +681,7 @@ static HOST_WRITTEN_AT: Mutex<std::collections::BTreeMap<u64, (u64, u32, u32, u3
 
 /// A texture the title placed at `address` (description words `desc`) was
 /// made: says so once if it lies in the memory of a texture the host
-/// copied into ([`host_written`]). Its own host copy is filled from title
+/// copied into ([`host_writes`]). Its own host copy is filled from title
 /// memory, which the copy never reached: the copied texels are on the
 /// card in the other texture, where no shader that reads this view finds
 /// them.
@@ -648,15 +715,65 @@ pub(crate) fn placed_in_host_written(address: u64, desc: &[u32; 14]) {
     }
 }
 
-/// Whether the host GPU wrote `resource` by a copy or resolve
-/// ([`host_written`]): its host copy cannot be made again from title
-/// memory.
+/// Whether the host GPU's copy or resolve on `resource` is still current
+/// (and has not since been overwritten by the title in watched or committed
+/// title memory).
 pub(crate) fn host_wrote(resource: usize) -> bool {
-    HOST_WRITTEN
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .is_some_and(|set| set.contains(&resource))
+    let state = {
+        let map = HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+        map.as_ref().and_then(|m| m.get(&resource).copied())
+    };
+    let Some(state) = state else {
+        return false;
+    };
+    let invalidated = if state.size > 0 && !state.memory.is_null() {
+        let start = state.memory as usize;
+        if let Some(prev_asked) = state.asked {
+            crate::watch::writes(start, start.saturating_add(state.size), true)
+                .is_some_and(|(_, written)| written.iter().any(|&(_, w)| w > prev_asked))
+        } else if let Some(prev_hash) = state.hash {
+            committed(state.memory, state.size)
+                && with_read(state.size, |buf| {
+                    crate::host::read_into(state.memory, buf) && blake3::hash(buf) != prev_hash
+                })
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if !invalidated {
+        return true;
+    }
+    let removed = {
+        let mut map = HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(m) = map.as_mut()
+            && m.get(&resource).is_some_and(|s| s.seq == state.seq)
+        {
+            m.remove(&resource);
+            true
+        } else {
+            false
+        }
+    };
+    if removed {
+        HOST_WRITTEN_AT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|_, d| d.5 != resource);
+        let staging = STAGING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|m| m.get(&resource).cloned());
+        if let Some(staging) = staging {
+            staging.forget();
+            staging
+                .dirty
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    false
 }
 
 /// The title released a resource.
@@ -691,14 +808,7 @@ pub(crate) fn title_written(texture: &ID3D12Resource) -> bool {
 /// submission if the memory changed. Leaves the texture in the copy
 /// destination state.
 pub(crate) fn upload(list: &HostList, resource: This, texture: &ID3D12Resource) {
-    let host_written = HOST_WRITTEN
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .is_some_and(|set| set.contains(&(resource as usize)));
-    // shortcut: a texture the host copied into keeps the host's contents
-    // even if the title later writes its memory too.
-    if host_written || !list.first_use(resource as usize) {
+    if host_wrote(resource as usize) || !list.first_use(resource as usize) {
         return;
     }
     let Some(staging) = staging(resource, texture) else {
@@ -1087,12 +1197,12 @@ impl Staging {
             // Not waited for: while the runtime remaps title memory the
             // texture is read through the kernel instead, whole or not at
             // all (`no_wait`).
-            let Some(mapped) = crate::watch::title_memory_reading_now() else {
+            let Some(mapped) = crate::watch::title_memory_reading_now_range(self.memory as usize, size) else {
                 return self.refresh_unlocked(last, size);
             };
             mapped
         } else {
-            waited(2, crate::watch::title_memory_reading)
+            waited(2, || crate::watch::title_memory_reading_range(self.memory as usize, size))
         };
         if !committed(self.memory, size) {
             // Partly mapped: a streamed texture with only some mips' pages
@@ -1441,20 +1551,20 @@ fn committed_by_query(at: *const u8, len: usize) -> bool {
 /// How many bytes of `[at, at + len)` are committed memory: all of a
 /// texture that is there, some of one streaming in (its smaller mips lie
 /// at the start of its memory, and their pages are mapped first), none of
-/// one not there. With neither the first nor the last page committed the
-/// answer is none without a look at the pages between (two queries for the
-/// slots whose texture is away, which are asked again and again).
+/// one not there. A texture can also have only interior mips present while
+/// streaming. Windows can skip each uncommitted run in a single query.
 pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
-    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
-    if len == 0 {
-        return 0;
-    }
     let start = at as usize;
     let end = start.saturating_add(len);
-    if !committed(at, 1) && !committed((end - 1) as *const u8, 1) {
+    if start == end {
         return 0;
     }
-    if !by_query() {
+    let query = by_query();
+    let ends_missing = !committed(at, 1) && !committed((end - 1) as *const u8, 1);
+    if ends_missing && ((end - 1) / 4096 - start / 4096 <= 1 || mapped_regions(start, end, true) == 0) {
+        return 0;
+    }
+    if !query {
         static BY_PAGE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *BY_PAGE.get_or_init(|| std::env::var_os("VICTORY_MAPPED_BY_PAGE").is_some_and(|v| v == "1")) {
             // By page, without the walk: whole pages, cut to the range.
@@ -1481,6 +1591,26 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
         }
         return there;
     }
+    mapped_regions(start, end, false)
+}
+
+/// Discovers whether `[start, start + len)` has any resident bytes to stage.
+#[allow(dead_code)]
+pub(crate) fn any_mapped(start: usize, len: usize) -> bool {
+    let end = start.saturating_add(len);
+    if start == end {
+        return false;
+    }
+    if committed(start as *const u8, 1) {
+        return true;
+    }
+    (end - 1) / 4096 > start / 4096 && mapped_regions(start, end, true) > 0
+}
+
+fn mapped_regions(start: usize, end: usize, first_only: bool) -> u64 {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery,
+    };
     let (mut p, mut there) = (start, 0u64);
     while p < end {
         // SAFETY: plain data filled in by the query.
@@ -1491,8 +1621,11 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
         if n == 0 || next <= p {
             break;
         }
-        if info.State == MEM_COMMIT {
+        if info.State == MEM_COMMIT && info.Protect & (PAGE_NOACCESS | PAGE_GUARD) == 0 {
             there += (next - p) as u64;
+            if first_only {
+                break;
+            }
         }
         p = next;
     }
@@ -1689,5 +1822,73 @@ mod title_memory_tests {
                 assert_ne!(VirtualFree(base.cast(), 0, MEM_RELEASE), 0);
             }
         }
+    }
+
+    #[test]
+    fn a_texture_with_only_interior_pages_counts_its_resident_bytes() {
+        use windows_sys::Win32::System::Memory::*;
+        const BLOCK: usize = 64 << 10;
+        // SAFETY: this private reservation is ours throughout the test.
+        unsafe {
+            let base = VirtualAlloc(std::ptr::null(), 5 * BLOCK, MEM_RESERVE, PAGE_NOACCESS).cast::<u8>();
+            assert!(!base.is_null());
+            let middle = base.add(2 * BLOCK);
+            assert_eq!(VirtualAlloc(middle.cast(), BLOCK, MEM_COMMIT, PAGE_READWRITE), middle.cast());
+            assert_eq!(super::mapped_bytes(base, 5 * BLOCK), BLOCK as u64);
+            assert!(super::any_mapped(base as usize, 5 * BLOCK));
+            assert_eq!(super::mapped_bytes(base.add(BLOCK - 3), 2 * BLOCK + 9), BLOCK as u64);
+            assert_eq!(super::mapped_bytes(base, 2 * BLOCK), 0);
+            assert_ne!(VirtualFree(middle.cast(), BLOCK, MEM_DECOMMIT), 0);
+            assert_eq!(super::mapped_bytes(base, 5 * BLOCK), 0);
+            assert!(!super::any_mapped(base as usize, 5 * BLOCK));
+            assert_ne!(VirtualFree(base.cast(), 0, MEM_RELEASE), 0);
+        }
+    }
+
+    #[test]
+    fn host_written_invalidates_after_write_watch_hit() {
+        use windows_sys::Win32::System::Memory::*;
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        const PAGE: usize = 64 << 10;
+        // SAFETY: private write-watched allocation freed at the end of the test.
+        let base = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                PAGE,
+                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            )
+        } as *mut u8;
+        assert!(!base.is_null());
+        let (asked, hash) = super::snapshot_host_written(base, PAGE);
+        assert!(asked.is_some());
+        let seq = super::HOST_WRITTEN_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let fake_resource = base as usize;
+        {
+            let mut map = super::HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+            map.get_or_insert_with(Default::default).insert(
+                fake_resource,
+                super::HostWrittenState {
+                    seq,
+                    memory: base,
+                    size: PAGE,
+                    asked,
+                    hash,
+                },
+            );
+        }
+        assert!(super::host_wrote(fake_resource));
+        // SAFETY: `base` is a committed RW watch-tracked page.
+        unsafe { base.write_volatile(0x42) };
+        assert!(!super::host_wrote(fake_resource));
+        assert!(
+            super::HOST_WRITTEN
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .is_none_or(|m| !m.contains_key(&fake_resource))
+        );
+        // SAFETY: freeing the allocation above.
+        assert_ne!(unsafe { VirtualFree(base.cast(), 0, MEM_RELEASE) }, 0);
     }
 }
