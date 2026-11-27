@@ -8932,6 +8932,29 @@ impl HostList {
     fn run_deferred(&self, batch: &mut Batch) {
         #[cfg(feature = "diagnostics")]
         use crate::copystat::{C, add};
+        let mut fills: Vec<(usize, usize, usize)> = Vec::new();
+        let flush_fills = |fills: &mut Vec<(usize, usize, usize)>| {
+            if fills.is_empty() {
+                return;
+            }
+            if fills.len() < 64 {
+                for &(dst, src, len) in fills.iter() {
+                    copy_fill(dst as *mut u8, src as *const u8, len);
+                }
+            } else {
+                let chunk = fills.len().div_ceil(4);
+                std::thread::scope(|s| {
+                    for part in fills.chunks(chunk) {
+                        s.spawn(move || {
+                            for &(dst, src, len) in part {
+                                copy_fill(dst as *mut u8, src as *const u8, len);
+                            }
+                        });
+                    }
+                });
+            }
+            fills.clear();
+        };
         for step in &self.deferred().copies {
             let started = std::time::Instant::now();
             let copied = match step {
@@ -8966,7 +8989,7 @@ impl HostList {
                     #[cfg(feature = "diagnostics")]
                     let _reads_as = crate::backreads::reading_as(crate::backreads::TITLE_COPY, 0);
                     crate::port::filled(src, len);
-                    copy_fill(dst as *mut u8, src as *const u8, len);
+                    fills.push((dst, src, len));
                     len
                 }
                 Step::Refresh(shadow, address, len) => {
@@ -9057,6 +9080,7 @@ impl HostList {
             preparing(0, started.elapsed().as_micros() as u64);
             preparing(1, copied as u64);
         }
+        flush_fills(&mut fills);
     }
 }
 
