@@ -18,7 +18,7 @@
 //! are plain atomic adds in every build.
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
 /// Totals since the start (microseconds unless said otherwise).
 #[derive(Clone, Copy)]
@@ -182,7 +182,18 @@ pub enum T {
     /// committing and unmapping them.
     DiskViews,
     DiskViewUs,
+    /// Draws or dispatches skipped without submitting, and host dynamic tables
+    /// refused during descriptor binding.
+    DroppedDraws,
+    RefusedTables,
     Count,
+}
+
+static WORLD_SEEN: AtomicBool = AtomicBool::new(false);
+
+/// Whether at least one world frame (`Submissions >= WORLD_SUBMISSIONS`) has finished.
+pub fn world_seen() -> bool {
+    WORLD_SEEN.load(Relaxed)
 }
 
 const N: usize = T::Count as usize;
@@ -356,9 +367,14 @@ pub fn keep_on_slow_cores(what: &str) -> bool {
 /// Whether frames are logged.
 pub fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| match std::env::var_os("VICTORY_FRAME_LOG") {
-        Some(v) => v != "0",
-        None => cfg!(feature = "diagnostics"),
+    *ON.get_or_init(|| {
+        if bench_config().is_some() {
+            return true;
+        }
+        match std::env::var_os("VICTORY_FRAME_LOG") {
+            Some(v) => v != "0",
+            None => cfg!(feature = "diagnostics"),
+        }
     })
 }
 
@@ -730,7 +746,13 @@ pub fn frame() {
             // Another thread presented: its processor time is not this frame's.
             (f.s[S_THREAD_USER], f.s[S_THREAD_KERNEL]) = (0.0, 0.0);
         }
+        if f.t[T::Submissions as usize] >= WORLD_SUBMISSIONS {
+            WORLD_SEEN.store(true, Relaxed);
+        }
+        bench_tick(&f);
         state.frames.push(f);
+    } else {
+        bench_init();
     }
     let elapsed = state.since.elapsed();
     if elapsed < std::time::Duration::from_secs(5) || state.frames.is_empty() {
@@ -779,6 +801,426 @@ fn kinds(frames: &[Frame]) -> String {
         o / 1e6,
         o / 1e3 / other.len().max(1) as f64
     )
+}
+
+#[derive(Clone, Debug)]
+struct BenchConfig {
+    secs: f64,
+    max_secs: f64,
+    warmup: usize,
+    wait_world_secs: f64,
+    out: Option<String>,
+    label: String,
+    has_shots: bool,
+}
+
+struct BenchState {
+    started: std::time::Instant,
+    warmup_left: usize,
+    first_world_at: Option<std::time::Instant>,
+    measurement_active: bool,
+    start_shot_armed: bool,
+    measure_start: Option<std::time::Instant>,
+    measure_done_s: Option<f64>,
+    world_frames: Vec<Frame>,
+    all_post_warmup: usize,
+    post_shot_stage: u8,
+    post_wait_frames: usize,
+}
+
+impl BenchState {
+    fn new(warmup: usize) -> Self {
+        Self {
+            started: std::time::Instant::now(),
+            warmup_left: warmup,
+            first_world_at: None,
+            measurement_active: false,
+            start_shot_armed: false,
+            measure_start: None,
+            measure_done_s: None,
+            world_frames: Vec::new(),
+            all_post_warmup: 0,
+            post_shot_stage: 0,
+            post_wait_frames: 0,
+        }
+    }
+
+    fn ready_to_measure_at(&self, wait_world_secs: f64, now: std::time::Instant) -> bool {
+        self.warmup_left == 0
+            && self
+                .first_world_at
+                .is_some_and(|t| now.saturating_duration_since(t).as_secs_f64() >= wait_world_secs)
+    }
+}
+
+fn parse_wait_world_secs(raw: Option<&str>) -> f64 {
+    raw.and_then(|v| v.parse::<f64>().ok())
+        .filter(|&v| v.is_finite() && v > 0.0)
+        .unwrap_or(0.0)
+}
+
+static BENCH_STATE: Mutex<Option<BenchState>> = Mutex::new(None);
+static BENCH_DONE: AtomicBool = AtomicBool::new(false);
+
+fn bench_config() -> Option<&'static BenchConfig> {
+    static CFG: std::sync::OnceLock<Option<BenchConfig>> = std::sync::OnceLock::new();
+    CFG.get_or_init(|| {
+        let secs = std::env::var("VICTORY_BENCH_SECS")
+            .ok()
+            .and_then(|v| v.parse::<f64>().ok())
+            .filter(|&v| v > 0.0)
+            .unwrap_or(0.0);
+        let max_secs_env = std::env::var("VICTORY_BENCH_MAX_SECS")
+            .ok()
+            .and_then(|v| v.parse::<f64>().ok())
+            .filter(|&v| v > 0.0);
+        if secs <= 0.0 && max_secs_env.is_none() {
+            return None;
+        }
+        let max_secs = max_secs_env.unwrap_or(240.0);
+        let warmup = std::env::var("VICTORY_BENCH_WARMUP")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(5);
+        let wait_world_secs = parse_wait_world_secs(
+            std::env::var("VICTORY_BENCH_WAIT_WORLD_SECS").ok().as_deref(),
+        );
+        let out = std::env::var("VICTORY_BENCH_OUT").ok().filter(|v| !v.is_empty());
+        let label = std::env::var("VICTORY_BENCH_LABEL")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| String::from("unlabeled"));
+        let has_shots = std::env::var_os("VICTORY_BENCH_SHOT_DIR")
+            .is_some_and(|v| !v.is_empty());
+        Some(BenchConfig {
+            secs,
+            max_secs,
+            warmup,
+            wait_world_secs,
+            out,
+            label,
+            has_shots,
+        })
+    })
+    .as_ref()
+}
+
+fn bench_init() {
+    let Some(cfg) = bench_config() else { return };
+    static WATCHDOG: std::sync::Once = std::sync::Once::new();
+    {
+        let mut guard = BENCH_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            *guard = Some(BenchState::new(cfg.warmup));
+        }
+    }
+    WATCHDOG.call_once(|| {
+        let max_secs = cfg.max_secs;
+        let _ = std::thread::Builder::new()
+            .name(String::from("victory-bench-watchdog"))
+            .spawn(move || {
+                std::thread::sleep(std::time::Duration::from_secs_f64(max_secs));
+                bench_finalize(true);
+            });
+    });
+}
+
+fn bench_tick(f: &Frame) {
+    let Some(cfg) = bench_config() else { return };
+    bench_init();
+    let shot_taken = crate::capture::take_bench_shot_taken();
+    let is_world = f.t[T::Submissions as usize] >= WORLD_SUBMISSIONS;
+    let should_finish = {
+        let mut guard = BENCH_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let state = guard.get_or_insert_with(|| BenchState::new(cfg.warmup));
+        if state.post_shot_stage > 0 {
+            if is_world {
+                match state.post_shot_stage {
+                    1 if shot_taken => {
+                        state.post_shot_stage = 2;
+                        state.post_wait_frames = 12;
+                    }
+                    2 => {
+                        if state.post_wait_frames > 0 {
+                            state.post_wait_frames -= 1;
+                            if state.post_wait_frames == 0 {
+                                crate::capture::arm_bench_shot("shot_2_post");
+                                state.post_shot_stage = 3;
+                            }
+                        }
+                    }
+                    3 if shot_taken => {
+                        state.post_shot_stage = 4;
+                    }
+                    _ => {}
+                }
+            }
+            state.post_shot_stage >= 4
+        } else if !state.measurement_active {
+            let now = std::time::Instant::now();
+            if is_world {
+                state.first_world_at.get_or_insert(now);
+                if state.warmup_left > 0 {
+                    state.warmup_left -= 1;
+                }
+            }
+            if state.ready_to_measure_at(cfg.wait_world_secs, now) {
+                state.measurement_active = true;
+                if cfg.has_shots && !state.start_shot_armed {
+                    state.start_shot_armed = true;
+                    crate::capture::arm_bench_shot("shot_0_start");
+                }
+            }
+            false
+        } else if shot_taken {
+            // Exclude the readback screenshot frame from timing.
+            false
+        } else {
+            state.all_post_warmup += 1;
+            if is_world {
+                if state.measure_start.is_none() {
+                    state.measure_start = Some(std::time::Instant::now());
+                }
+                state.world_frames.push(f.clone());
+            }
+            let done = cfg.secs > 0.0
+                && state
+                    .measure_start
+                    .is_some_and(|t| t.elapsed().as_secs_f64() >= cfg.secs)
+                && state.world_frames.len() >= 2;
+            if done {
+                state.measure_done_s = state.measure_start.map(|t| t.elapsed().as_secs_f64());
+                if cfg.has_shots {
+                    crate::capture::arm_bench_shot("shot_1_end");
+                    state.post_shot_stage = 1;
+                    false
+                } else {
+                    true
+                }
+            } else {
+                false
+            }
+        }
+    };
+    if should_finish {
+        bench_finalize(false);
+    }
+}
+
+fn percentile_ms(sorted_ms: &[f64], p: f64) -> f64 {
+    if sorted_ms.is_empty() {
+        return 0.0;
+    }
+    let idx = ((sorted_ms.len() - 1) as f64 * p).round() as usize;
+    sorted_ms[idx.min(sorted_ms.len() - 1)]
+}
+
+fn escape_json_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn bench_summary_json(
+    label: &str,
+    timed_out: bool,
+    elapsed_total_s: f64,
+    measure_s: f64,
+    world_frames: &[Frame],
+    all_frames: usize,
+) -> String {
+    let profile = if cfg!(feature = "diagnostics") {
+        "diagnostics"
+    } else {
+        "release"
+    };
+    let mut ms_list: Vec<f64> = world_frames.iter().map(|f| f.us / 1e3).collect();
+    ms_list.sort_by(f64::total_cmp);
+    let min_ms = ms_list.first().copied().unwrap_or(0.0);
+    let max_ms = ms_list.last().copied().unwrap_or(0.0);
+    let p50_ms = percentile_ms(&ms_list, 0.50);
+    let p95_ms = percentile_ms(&ms_list, 0.95);
+    let p99_ms = percentile_ms(&ms_list, 0.99);
+    let world_us_sum: f64 = world_frames.iter().map(|f| f.us).sum();
+    let world_count = world_frames.len();
+    let avg_world_fps = if world_us_sum > 0.0 {
+        world_count as f64 * 1e6 / world_us_sum
+    } else {
+        0.0
+    };
+    let wall_world_fps = if measure_s > 0.0 && world_count > 0 {
+        world_count as f64 / measure_s
+    } else {
+        0.0
+    };
+    let refs: Vec<&Frame> = world_frames.iter().collect();
+    let m = if refs.is_empty() {
+        Frame {
+            number: 0,
+            at: 0.0,
+            us: 0.0,
+            t: [0.0; N],
+            s: [0.0; S],
+            h: [0.0; HN],
+        }
+    } else {
+        mean(&refs)
+    };
+    let dropped_draws: u64 = world_frames
+        .iter()
+        .map(|f| f.t[T::DroppedDraws as usize].max(0.0) as u64)
+        .sum();
+    let refused_tables: u64 = world_frames
+        .iter()
+        .map(|f| f.t[T::RefusedTables as usize].max(0.0) as u64)
+        .sum();
+    let min_free_mb = world_frames
+        .iter()
+        .map(|f| f.s[S_FREE_MB])
+        .fold(f64::INFINITY, f64::min);
+    let min_free_mb = if min_free_mb.is_finite() { min_free_mb } else { 0.0 };
+    let mt = |x: T| m.t[x as usize] / 1e3;
+    let vt = |x: T| m.t[x as usize];
+    format!(
+        "{{\
+\"label\":\"{}\",\
+\"build_profile\":\"{}\",\
+\"timed_out\":{},\
+\"elapsed_total_s\":{:.3},\
+\"measure_s\":{:.3},\
+\"world_frames\":{},\
+\"all_frames\":{},\
+\"avg_world_fps\":{:.3},\
+\"wall_world_fps\":{:.3},\
+\"mean_ms\":{:.3},\
+\"p50_ms\":{:.3},\
+\"p95_ms\":{:.3},\
+\"p99_ms\":{:.3},\
+\"min_ms\":{:.3},\
+\"max_ms\":{:.3},\
+\"present_ms\":{:.3},\
+\"prepare_ms\":{:.3},\
+\"worker_ms\":{:.3},\
+\"card_wait_ms\":{:.3},\
+\"copy_ms\":{:.3},\
+\"copy_mb\":{:.3},\
+\"copy_back_ms\":{:.3},\
+\"copy_back_mb\":{:.3},\
+\"card_idle_ms\":{:.3},\
+\"card_idle_behind_ms\":{:.3},\
+\"card_sync_ms\":{:.3},\
+\"card_check_ms\":{:.3},\
+\"card_lists_ms\":{:.3},\
+\"refresh_ms\":{:.3},\
+\"refresh_still_ms\":{:.3},\
+\"remap_ms\":{:.3},\
+\"uploads\":{:.1},\
+\"draws\":{:.1},\
+\"submissions\":{:.1},\
+\"pipelines_made\":{:.1},\
+\"pipelines_loaded\":{:.1},\
+\"pipeline_wait_ms\":{:.3},\
+\"guard_faults\":{:.1},\
+\"page_faults\":{:.1},\
+\"dropped_draws\":{},\
+\"refused_tables\":{},\
+\"min_free_mb\":{:.0}\
+}}",
+        escape_json_str(label),
+        profile,
+        timed_out,
+        elapsed_total_s,
+        measure_s,
+        world_count,
+        all_frames,
+        avg_world_fps,
+        wall_world_fps,
+        m.us / 1e3,
+        p50_ms,
+        p95_ms,
+        p99_ms,
+        min_ms,
+        max_ms,
+        mt(T::PresentUs),
+        mt(T::PrepareUs),
+        mt(T::WorkerUs),
+        mt(T::CardWaitUs),
+        mt(T::CopyUs),
+        vt(T::CopyBytes) / 1e6,
+        mt(T::CopyBackUs),
+        vt(T::CopyBackBytes) / 1e6,
+        mt(T::CardIdleUs),
+        mt(T::CardIdleBehindUs),
+        mt(T::CardSyncUs),
+        mt(T::CardCheckUs),
+        mt(T::CardListsUs),
+        mt(T::RefreshUs),
+        mt(T::RefreshStillUs),
+        mt(T::RemapUs),
+        vt(T::Uploads),
+        m.s[S_DRAWS],
+        vt(T::Submissions),
+        m.s[S_PIPELINES_MADE],
+        m.s[S_PIPELINES_LOADED],
+        mt(T::PipelineWaitUs),
+        vt(T::GuardFaults),
+        m.s[S_PAGE_FAULTS],
+        dropped_draws,
+        refused_tables,
+        min_free_mb,
+    )
+}
+
+fn bench_finalize(timed_out: bool) {
+    if BENCH_DONE.swap(true, Relaxed) {
+        return;
+    }
+    let Some(cfg) = bench_config() else { return };
+    #[cfg(windows)]
+    crate::pipeline::save_library();
+    let snapshot = {
+        let mut guard = BENCH_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        guard.take()
+    };
+    let (elapsed_total_s, measure_s, world_frames, all_frames) = match snapshot {
+        Some(s) => (
+            s.started.elapsed().as_secs_f64(),
+            s.measure_done_s
+                .unwrap_or_else(|| s.measure_start.map_or(0.0, |t| t.elapsed().as_secs_f64())),
+            s.world_frames,
+            s.all_post_warmup,
+        ),
+        None => (0.0, 0.0, Vec::new(), 0),
+    };
+    let json = bench_summary_json(
+        &cfg.label,
+        timed_out,
+        elapsed_total_s,
+        measure_s,
+        &world_frames,
+        all_frames,
+    );
+    if let Some(ref out) = cfg.out {
+        let path = std::path::Path::new(out);
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Err(e) = std::fs::write(path, &json) {
+            tracing::warn!(out, error = %e, "benchmark summary file not written");
+        }
+    }
+    tracing::info!("BENCH_SUMMARY: {json}");
+    std::process::exit(if timed_out { 2 } else { 0 });
 }
 
 #[cfg(test)]
@@ -832,5 +1274,44 @@ mod tests {
         here(H::PaceUs, 5);
         here(H::PaceUs, 6);
         assert_eq!(HERE.with(|c| c.get())[H::PaceUs as usize], 11);
+    }
+
+    #[test]
+    fn bench_summary_computes_fps_percentiles_and_drops() {
+        let mut f0 = frame(1, 50.0);
+        f0.t[T::Submissions as usize] = 10.0;
+        f0.t[T::DroppedDraws as usize] = 2.0;
+        f0.s[S_FREE_MB] = 12_000.0;
+        let mut f1 = frame(2, 100.0);
+        f1.t[T::Submissions as usize] = 12.0;
+        f1.t[T::RefusedTables as usize] = 1.0;
+        f1.s[S_FREE_MB] = 11_500.0;
+        let mut f2 = frame(3, 150.0);
+        f2.t[T::Submissions as usize] = 9.0;
+        f2.s[S_FREE_MB] = 11_800.0;
+        let json = bench_summary_json("test", false, 1.0, 0.3, &[f0, f1, f2], 4);
+        assert!(json.contains("\"avg_world_fps\":10.000"), "{json}");
+        assert!(json.contains("\"p50_ms\":100.000"), "{json}");
+        assert!(json.contains("\"p95_ms\":150.000"), "{json}");
+        assert!(json.contains("\"dropped_draws\":2"), "{json}");
+        assert!(json.contains("\"refused_tables\":1"), "{json}");
+        assert!(json.contains("\"min_free_mb\":11500"), "{json}");
+    }
+
+    #[test]
+    fn wait_world_secs_gates_measurement_readiness() {
+        assert_eq!(parse_wait_world_secs(None), 0.0);
+        assert_eq!(parse_wait_world_secs(Some("-5")), 0.0);
+        assert_eq!(parse_wait_world_secs(Some("nan")), 0.0);
+        assert_eq!(parse_wait_world_secs(Some("12.5")), 12.5);
+
+        let t0 = std::time::Instant::now();
+        let mut state = BenchState::new(1);
+        assert!(!state.ready_to_measure_at(5.0, t0));
+        state.first_world_at = Some(t0);
+        assert!(!state.ready_to_measure_at(5.0, t0 + std::time::Duration::from_secs(6)));
+        state.warmup_left = 0;
+        assert!(!state.ready_to_measure_at(5.0, t0 + std::time::Duration::from_secs(4)));
+        assert!(state.ready_to_measure_at(5.0, t0 + std::time::Duration::from_secs(5)));
     }
 }
