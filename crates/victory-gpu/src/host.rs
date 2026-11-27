@@ -3679,9 +3679,9 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
                 }
                 &Step::Fill(_, src, len) => {
                     if touches(written, src, src + len) {
-                        // Not waited for, and checked when the flights land
-                        // (`fill_ahead`).
-                        if fill_ahead::on() {
+                        // Not waited for unless this 64 KiB block previously hit
+                        // an unlanded GPU write hazard (`fill_ahead`).
+                        if fill_ahead::on() && !fill_ahead::is_hazardous(src, len) {
                             if count {
                                 fill_ahead::read(src, len);
                             }
@@ -3734,10 +3734,10 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
 /// lands (the bytes going into title memory are compared with the ones
 /// there, over every fill that read ahead of them) and from then on fills
 /// wait as before. `VICTORY_FILL_WAIT=1`: they wait from the start.
-mod fill_ahead {
-    use std::collections::HashMap;
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-    use std::sync::{Mutex, OnceLock};
+pub(crate) mod fill_ahead {
+    use std::collections::{HashMap, HashSet};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
+    use std::sync::{LazyLock, Mutex, OnceLock, RwLock};
 
     /// Fills are looked up by the 64 KiB of title memory they read.
     const PIECE: usize = 1 << 16;
@@ -3746,8 +3746,11 @@ mod fill_ahead {
     /// every present that waits).
     const KEEP: u64 = 16;
 
-    /// A flight changed bytes a fill had read ahead of it: fills wait.
-    static WAIT: AtomicBool = AtomicBool::new(false);
+    /// Fast-path flag indicating whether any 64 KiB block has triggered a hazard.
+    static HAS_HAZARDS: AtomicBool = AtomicBool::new(false);
+    /// 64 KiB blocks (`addr >> 16`) that observed unlanded shader writes.
+    static HAZARD_BLOCKS: LazyLock<RwLock<HashSet<usize>>> =
+        LazyLock::new(|| RwLock::new(HashSet::new()));
     /// Since the last frame line: fills that read ahead; landings' writes
     /// that touched one's piece. Since the start: fills that read bytes a
     /// flight then changed.
@@ -3778,7 +3781,40 @@ mod fill_ahead {
 
     pub(super) fn on() -> bool {
         static ON: OnceLock<bool> = OnceLock::new();
-        *ON.get_or_init(|| std::env::var_os("VICTORY_FILL_WAIT").is_none_or(|v| v != "1")) && !WAIT.load(Relaxed)
+        *ON.get_or_init(|| std::env::var_os("VICTORY_FILL_WAIT").is_none_or(|v| v != "1"))
+    }
+
+    /// Returns `true` if `[src, src + len)` overlaps any 64 KiB block that
+    /// previously observed an in-flight shader write hazard.
+    pub(crate) fn is_hazardous(src: usize, len: usize) -> bool {
+        if len == 0 || !HAS_HAZARDS.load(Acquire) {
+            return false;
+        }
+        let first = src / PIECE;
+        let last = src.saturating_add(len - 1) / PIECE;
+        let blocks = HAZARD_BLOCKS.read().unwrap_or_else(|e| e.into_inner());
+        (first..=last).any(|b| blocks.contains(&b))
+    }
+
+    /// Marks `[from, to)` 64 KiB blocks as hazardous, returning `true` if at
+    /// least one newly-marked block was added.
+    pub(crate) fn mark_hazardous(from: usize, to: usize) -> bool {
+        if from >= to {
+            return false;
+        }
+        let first = from / PIECE;
+        let last = to.saturating_sub(1) / PIECE;
+        let mut added = false;
+        {
+            let mut blocks = HAZARD_BLOCKS.write().unwrap_or_else(|e| e.into_inner());
+            for b in first..=last {
+                added |= blocks.insert(b);
+            }
+        }
+        if added {
+            HAS_HAZARDS.store(true, Release);
+        }
+        added
     }
 
     /// A fill reads `len` bytes at `src` ahead of flights that may write
@@ -3804,7 +3840,7 @@ mod fill_ahead {
     /// A landing is about to put `new` into title memory at `at`: bytes
     /// shaders wrote, merged into the title's.
     pub(crate) fn wrote(at: usize, new: &[u8]) {
-        if new.is_empty() || WAIT.load(Relaxed) {
+        if new.is_empty() {
             return;
         }
         let frame = crate::frame::current();
@@ -3836,11 +3872,10 @@ mod fill_ahead {
             }
             let n = COUNT[2].fetch_add(1, Relaxed) + 1;
             let first = now.iter().zip(&new[a - at..b - at]).position(|(x, y)| x != y).unwrap_or(0);
-            if !WAIT.swap(true, Relaxed) {
+            if mark_hazardous(from, to) {
                 tracing::warn!(
                     "a fill of upload memory read {} bytes at {from:#x} in frame {read_in} ahead of a flight whose shaders changed \
-                     them (first at {:#x}, landed in frame {frame}): the lists of that submission drew with the bytes from before. \
-                     Fills wait for flights again from here on, as with VICTORY_FILL_WAIT=1 ({n} such fills)",
+                     them (first at {:#x}, landed in frame {frame}): future fills touching this 64 KiB block wait for flights ({n} such fills)",
                     to - from,
                     a + first
                 );
@@ -3873,7 +3908,7 @@ mod fill_ahead {
             ahead as f64 / frames,
             looked as f64 / frames,
             COUNT[2].load(Relaxed),
-            if WAIT.load(Relaxed) { " (fills wait again)" } else { "" }
+            if HAS_HAZARDS.load(Relaxed) { " (hazardous 64 KiB blocks wait)" } else { "" }
         );
     }
 }
@@ -8932,33 +8967,86 @@ impl HostList {
     fn run_deferred(&self, batch: &mut Batch) {
         #[cfg(feature = "diagnostics")]
         use crate::copystat::{C, add};
-        let mut fills: Vec<(usize, usize, usize)> = Vec::new();
-        let flush_fills = |fills: &mut Vec<(usize, usize, usize)>| {
-            if fills.is_empty() {
-                return;
-            }
-            if fills.len() < 64 {
-                for &(dst, src, len) in fills.iter() {
-                    copy_fill(dst as *mut u8, src as *const u8, len);
+        struct FillBatch {
+            items: Vec<(usize, usize, usize)>,
+            min_src: usize,
+            max_src_end: usize,
+            prev_dst_end: usize,
+            monotonic_disjoint: bool,
+        }
+        impl FillBatch {
+            fn new() -> Self {
+                Self {
+                    items: Vec::new(),
+                    min_src: usize::MAX,
+                    max_src_end: 0,
+                    prev_dst_end: 0,
+                    monotonic_disjoint: true,
                 }
-            } else {
-                let chunk = fills.len().div_ceil(4);
-                std::thread::scope(|s| {
-                    for part in fills.chunks(chunk) {
-                        s.spawn(move || {
-                            for &(dst, src, len) in part {
-                                copy_fill(dst as *mut u8, src as *const u8, len);
-                            }
-                        });
-                    }
-                });
             }
-            fills.clear();
-        };
+            #[inline]
+            fn push(&mut self, dst: usize, src: usize, len: usize) {
+                self.min_src = self.min_src.min(src);
+                self.max_src_end = self.max_src_end.max(src.saturating_add(len));
+                self.monotonic_disjoint &= dst >= self.prev_dst_end;
+                self.prev_dst_end = dst.saturating_add(len);
+                self.items.push((dst, src, len));
+            }
+            #[inline]
+            fn overlaps_src(&self, at: usize, len: usize) -> bool {
+                !self.items.is_empty() && at < self.max_src_end && at.saturating_add(len) > self.min_src
+            }
+            fn flush(&mut self) {
+                if self.items.is_empty() {
+                    return;
+                }
+                let can_parallel = self.items.len() >= 64
+                    && crate::plaincopy::on()
+                    && (self.monotonic_disjoint || {
+                        let mut ranges: Vec<(usize, usize)> = self
+                            .items
+                            .iter()
+                            .map(|&(d, _, l)| (d, d.saturating_add(l)))
+                            .collect();
+                        ranges.sort_unstable_by_key(|&(d, _)| d);
+                        ranges.windows(2).all(|w| w[0].1 <= w[1].0)
+                    });
+                if !can_parallel {
+                    #[cfg(feature = "diagnostics")]
+                    let _reads_as = crate::backreads::reading_as(crate::backreads::TITLE_COPY, 0);
+                    for &(dst, src, len) in &self.items {
+                        copy_fill(dst as *mut u8, src as *const u8, len);
+                    }
+                } else {
+                    let chunk = self.items.len().div_ceil(4);
+                    std::thread::scope(|s| {
+                        for part in self.items.chunks(chunk) {
+                            s.spawn(move || {
+                                #[cfg(feature = "diagnostics")]
+                                let _reads_as =
+                                    crate::backreads::reading_as(crate::backreads::TITLE_COPY, 0);
+                                for &(dst, src, len) in part {
+                                    copy_fill(dst as *mut u8, src as *const u8, len);
+                                }
+                            });
+                        }
+                    });
+                }
+                self.items.clear();
+                self.min_src = usize::MAX;
+                self.max_src_end = 0;
+                self.prev_dst_end = 0;
+                self.monotonic_disjoint = true;
+            }
+        }
+        let mut fills = FillBatch::new();
         for step in &self.deferred().copies {
             let started = std::time::Instant::now();
             let copied = match step {
                 &Step::Copy(dst, src, len) => {
+                    if fills.overlaps_src(dst, len) {
+                        fills.flush();
+                    }
                     #[cfg(feature = "diagnostics")]
                     {
                         add(C::Copies, 1);
@@ -8986,10 +9074,8 @@ impl HostList {
                         add(C::CopyBytes, len as u64);
                         fill_check::runs(src, len);
                     }
-                    #[cfg(feature = "diagnostics")]
-                    let _reads_as = crate::backreads::reading_as(crate::backreads::TITLE_COPY, 0);
                     crate::port::filled(src, len);
-                    fills.push((dst, src, len));
+                    fills.push(dst, src, len);
                     len
                 }
                 Step::Refresh(shadow, address, len) => {
@@ -9002,6 +9088,9 @@ impl HostList {
                     continue;
                 }
                 Step::Run(work, Some((at, len))) if near_writes() => {
+                    if fills.overlaps_src(*at, *len) {
+                        fills.flush();
+                    }
                     // Its place is known: only what it touches is brought up
                     // to date first and checked again after it, and the
                     // submission's one asking stands, told of the write, as
@@ -9019,6 +9108,7 @@ impl HostList {
                     continue;
                 }
                 Step::Run(work, _) | Step::Host(work) => {
+                    fills.flush();
                     if matches!(step, Step::Run(..)) {
                         batch.title_written();
                     } else if !batch.due_textures.is_empty() {
@@ -9080,7 +9170,7 @@ impl HostList {
             preparing(0, started.elapsed().as_micros() as u64);
             preparing(1, copied as u64);
         }
-        flush_fills(&mut fills);
+        fills.flush();
     }
 }
 
