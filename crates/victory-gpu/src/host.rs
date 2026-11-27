@@ -3663,7 +3663,7 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
                         // buffer of its own, four a frame, 43 to 60 ms a
                         // frame) and neither side had other bytes after
                         // one. A copy INTO such a range still waits.
-                        if !touches(written, dst, dst + len) && fill_ahead::on() {
+                        if !touches(written, dst, dst + len) && fill_ahead::on() && !fill_ahead::is_hazardous(src, len) {
                             if count {
                                 fill_ahead::read(src, len);
                             }
@@ -3744,7 +3744,7 @@ pub(crate) mod fill_ahead {
     /// A fill is checked against flights that land this many frames after
     /// it at most (flights are settled at 256 lists in the air, and by
     /// every present that waits).
-    const KEEP: u64 = 4;
+    const KEEP: u64 = 16;
 
     /// Fast-path flag indicating whether any 64 KiB block has triggered a hazard.
     static HAS_HAZARDS: AtomicBool = AtomicBool::new(false);
@@ -3894,7 +3894,6 @@ pub(crate) mod fill_ahead {
                     a + first
                 );
             }
-            return;
         }
     }
 
@@ -9067,7 +9066,13 @@ impl HostList {
             let started = std::time::Instant::now();
             let copied = match step {
                 &Step::Copy(dst, src, len) => {
-                    if fills.overlaps_src(dst, len) {
+                    if !fills.items.is_empty()
+                        && (fills.overlaps_src(dst, len)
+                            || (len > 0
+                                && (dst / crate::watch::PAGE
+                                    ..=(dst.saturating_add(len - 1) / crate::watch::PAGE))
+                                    .any(|p| !crate::inplace::pages_of(p).is_empty())))
+                    {
                         fills.flush();
                     }
                     #[cfg(feature = "diagnostics")]
@@ -10477,7 +10482,7 @@ impl Meter {
             self.caption = Some(buffer);
         }
         let Some(caption) = &self.caption else { return };
-        let text = format!(" | VIctory {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame");
+        let text = format!(" | NVIctory {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame");
         let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
         text.push(0);
         // Setting the text waits for the window's thread (a title thread,
@@ -11158,7 +11163,7 @@ extern "system" fn window_proc(
 }
 
 fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
-    const CLASS: PCWSTR = w!("VIctory");
+    const CLASS: PCWSTR = w!("NVIctory");
     // SAFETY: registers our class once and creates a window of it.
     unsafe {
         let instance = GetModuleHandleW(None)?;
@@ -11181,7 +11186,7 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
         CreateWindowExW(
             WINDOW_EX_STYLE(0),
             CLASS,
-            w!("VIctory"),
+            w!("NVIctory"),
             WS_OVERLAPPEDWINDOW | WS_VISIBLE,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
