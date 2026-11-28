@@ -298,11 +298,10 @@ impl<'a> Lower<'a> {
         self.memory(low, high, guard)
     }
 
-    /// Reads the 12 dwords of the second 64 bytes of a 128-byte box node,
-    /// reusing the first half's directory lookup whenever the node stays
-    /// inside the same 64 KiB page (`(low & 0xFFFF) <= 0xFF80`, 1023 of 1024
-    /// nodes). Only a node straddling a 64 KiB page boundary takes the slow
-    /// directory lookup branch.
+    /// Reads the 12 dwords of the second 64 bytes of a 128-byte box node
+    /// straight-line (no nested control-flow split or 13-way PHI merge inside
+    /// the ray-traversal loop, preserving NVIDIA Wave32 VGPR occupancy with
+    /// ReBAR VRAM directory caching).
     fn bvh_second_words(&mut self, at: NodeAt) -> (Vec<V>, Option<V>) {
         match at {
             NodeAt::Buffer { handle, byte } => {
@@ -313,44 +312,7 @@ impl<'a> Lower<'a> {
                     None,
                 )
             }
-            NodeAt::Memory {
-                handle,
-                byte,
-                low,
-                high,
-                mapped,
-            } => {
-                let head = self.cur;
-                let (in_page, last_whole, size) = (
-                    self.s.m.i32(0xFFFF),
-                    self.s.m.i32(0xFF80),
-                    self.s.m.i32(64),
-                );
-                let within = self.s.m.bin(head, Bin::And, low, in_page);
-                let leaves = self.s.m.cmp(head, pred::IUGT, within, last_whole);
-                let (far, near, join) = (
-                    self.s.m.new_block(),
-                    self.s.m.new_block(),
-                    self.s.m.new_block(),
-                );
-                self.s.m.terminate(head, Term::CondBr(leaves, far, near));
-
-                // Fast path: same 64 KiB page — reuse handle and mapped flag.
-                self.cur = near;
-                let near_byte = self.s.m.bin(near, Bin::Add, byte, size);
-                let near_at = NodeAt::Memory {
-                    handle,
-                    byte: near_byte,
-                    low,
-                    high,
-                    mapped,
-                };
-                let near_words = self.bvh_node_words(near_at, None, 0, 12);
-                let near_end = self.cur;
-                self.s.m.terminate(near_end, Term::Br(join));
-
-                // Slow path: crosses 64 KiB boundary — look up the next page.
-                self.cur = far;
+            NodeAt::Memory { low, high, .. } => {
                 let (far_low, far_high) = self.address_plus(low, high, 64);
                 let (far_handle, far_byte, far_mapped) = self.bvh_memory(far_low, far_high, None);
                 let far_at = NodeAt::Memory {
@@ -360,27 +322,10 @@ impl<'a> Lower<'a> {
                     high: far_high,
                     mapped: far_mapped,
                 };
-                let far_words = self.bvh_node_words(far_at, None, 0, 12);
-                let far_end = self.cur;
-                self.s.m.terminate(far_end, Term::Br(join));
-
-                self.cur = join;
-                let i32t = self.s.t.i32;
-                let words = near_words
-                    .iter()
-                    .zip(&far_words)
-                    .map(|(&n, &f)| {
-                        let phi = self.s.m.phi(join, i32t);
-                        self.s.m.set_phi(phi, vec![(n, near_end), (f, far_end)]);
-                        phi
-                    })
-                    .collect();
-                let i1t = self.s.m.type_of(mapped);
-                let there = self.s.m.phi(join, i1t);
-                self.s
-                    .m
-                    .set_phi(there, vec![(mapped, near_end), (far_mapped, far_end)]);
-                (words, Some(there))
+                (
+                    self.bvh_node_words(far_at, None, 0, 12),
+                    Some(far_mapped),
+                )
             }
         }
     }

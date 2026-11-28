@@ -56,3 +56,31 @@ Continuous autonomous rendering engineering log for NVIctory on NVIDIA GeForce R
   - `cargo clippy --workspace --all-targets -- -D warnings`: 0 warnings
   - `cargo test -p victory-shader --lib --locked emit::water_tile_slots`: 2/2 PASS
   - `cargo test -p victory-shader --lib --locked emit::wave64_tests`: 14/14 PASS
+
+---
+
+## Iteration #4 — D3D12 Debug Layer Validation & Pipeline Creation Audit
+
+- **Target:** Validate all new VRAM arena barriers, descriptor runs, and indirect execution paths under `VICTORY_D3D12_DEBUG=1` (0 errors target), and audit boot-time `pipeline creation method` warnings.
+- **Findings:**
+  - `VICTORY_D3D12_DEBUG=1` across `memory` (20/20) and `indirect` (18/18) hardware/WARP suites reported **0 D3D12 Debug Layer errors**.
+  - `slot=0x1c8` and `slot=0x218` warnings in `crates/victory-gpu/src/device.rs` are console precompiled cached PSO entrypoints; the title cleanly falls back to standard `CreateGraphicsPipelineState` / `CreateComputePipelineState` with `0 dropped_draws` and `0 refused_tables`.
+
+---
+
+## Iteration #5 — Wave32 Ray-Walker Occupancy Recovery & Default-Config 4K Verification
+
+- **Target:** Eliminate the +49 ms/frame GPU regression observed after Iteration #2's nested branch in `bvh_second_words`, while keeping the branchless `mapped` unmapped-page hit guard intact.
+- **Root Cause:** Adding `CondBr(leaves, far, near)` + 13 PHI nodes inside `bvh_boxes` (already nested inside the ray-traversal loop) increased VGPR pressure and halved NVIDIA Wave32 warp occupancy (`card_lists_ms`: `95.2 ms` -> `163.4 ms`, GPU frame time `48.6 ms` -> `97.7 ms`, FPS `5.74` -> `4.43`). With the ReBAR VRAM directory (`gpu_upload_buffer`), straight-line reads of the second half hit L1/L2 VRAM cleanly without extra control-flow divergence.
+- **Architectural Fix:** Replaced the nested branch + 13-PHI split in `crates/victory-shader/src/emit/intersect.rs::bvh_second_words` with straight-line reads while keeping the branchless `mapped` unmapped-page hit guard.
+- **Final Default-Config 4K Verification (RTX 5060 Ti 16 GB, Native 3840x2160, Warm Cache, Zero Extra Env Vars):**
+  - `cargo xtask policy`: 216 files OK
+  - `cargo clippy --workspace --all-targets -- -D warnings`: 0 warnings
+  - `cargo test -p victory-shader --lib --locked emit::intersect_tests`: 7/7 PASS
+  - `cargo test -p victory-shader --lib --locked emit::wave64_tests`: 14/14 PASS
+  - `victory selftest`: 64/64 Wave32 2D warp oracle PASS
+  - Live 4K benchmark (`iter_final_rt_verified`, 121 world frames, default config with RTGI ON):
+    - **6.000 avg world FPS** (`6.038 wall FPS`, `mean 166.7 ms`, `p50 155.8 ms`, `p95 256.4 ms`, `card_lists 88.4 ms`)
+    - `4,962.9 draws/frame`, `0 dropped_draws`, `0 refused_tables`, `0.0 pipelines_made`, `4,033 MB min_free_mb`
+    - Arena steady state: 29 VRAM arenas (1,769 MB), **0 faults/frame**, 0 evicts, 60 small readbacks.
+    - Visual: Full RTGI indirect bounce lighting, crisp ray-traced wire-mesh shadows, zero shadow bars, zero missing geometry.
