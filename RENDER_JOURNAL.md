@@ -41,3 +41,18 @@ Continuous autonomous rendering engineering log for NVIctory on NVIDIA GeForce R
   - `cargo clippy --workspace --all-targets -- -D warnings`: 0 warnings
   - `cargo test -p victory-shader --lib --locked emit::intersect_tests`: 7/7 hardware RTX tests PASS (bit-for-bit match against reference)
   - `cargo test -p victory-shader --lib --locked emit::wave64_tests`: 14/14 PASS
+
+---
+
+## Iteration #3 — Wave32 Per-Lane Water Transmission Tile Allocation
+
+- **Target:** Eliminate 16x16 dark lighting blocks on water surfaces caused by cross-half-wave slot collisions in `CS_TransmissionVolumetrics_GenerateTiles` on 32-lane NVIDIA warps.
+- **Root Cause:** The console shader allocates water tile list slots once per 64-lane wave via lane 0's `buffer_atomic_add` + per-lane ballot rank. On Wave32 hosts, the two 32-lane halves compute overlapping list indices without exact cross-half-wave ballot exchange, causing the second half to overwrite the first half's water tiles.
+- **Architectural Fix:**
+  - Added standalone module `crates/victory-shader/src/emit/water_tile_slots.rs` (zero size growth to `lower.rs`), verifying exact container digest, ISA byte length (`2112`), and FNV-1a code hash before rewriting both tile-list appends (`FRONT` and `BACK`) to per-lane `buffer_atomic_add` of `1` while preserving branch targets, waits, list-size loads, and downstream reversal logic.
+  - Wired `emit::host_form()` in `crates/victory-shader/src/emit/mod.rs` to apply the rewrite automatically on Wave32 hosts (`VICTORY_WATER_TILE_SLOTS=0` opt-out).
+- **Verification:**
+  - `cargo xtask policy`: 216 files OK
+  - `cargo clippy --workspace --all-targets -- -D warnings`: 0 warnings
+  - `cargo test -p victory-shader --lib --locked emit::water_tile_slots`: 2/2 PASS
+  - `cargo test -p victory-shader --lib --locked emit::wave64_tests`: 14/14 PASS
