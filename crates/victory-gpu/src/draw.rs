@@ -2592,7 +2592,9 @@ impl State {
                 // No budget of the frame's: the run serves the sources
                 // alone, within their own bytes.
                 PASS_BUDGET.set(Some((0, 0)));
+                crate::texture::set_force_tile_room(mode == BakeMode::Full);
                 Self::heap_textures(Into::List(list), heap, host);
+                crate::texture::set_force_tile_room(false);
                 PASS_BUDGET.set(None);
                 PASS_SOURCES.set(None);
                 done = PASS_SOURCED.get();
@@ -2649,7 +2651,7 @@ impl State {
             if sources.queued.contains(&index) {
                 continue;
             }
-            if host.texture_slot_made_from(index, handle) {
+            if host.texture_slot_has_contents(index, handle) {
                 sources.ready += 1;
             } else if let Some(View::Placed(false, resource, desc)) = crate::descriptor::view(handle)
                 && crate::texture::mapped_bytes(
@@ -2667,10 +2669,11 @@ impl State {
 
     /// Of a bake draw's textures, the ones the draw samples wrong: placed
     /// by the title in memory that is there, with a host slot that shows
-    /// nothing of them. Counted when the runs before the draw are done.
+    /// nothing of them (or a levels-on-demand copy with zero mapped tiles).
+    /// Counted when the runs before the draw are done.
     fn bake_missing(sources: &BakeSources, host: &crate::descriptor::host::HostHeap) -> u64 {
         let missing = |&&(index, handle): &&(u32, u64)| {
-            !host.texture_slot_made_from(index, handle)
+            !host.texture_slot_has_contents(index, handle)
                 && matches!(
                     crate::descriptor::view(handle),
                     Some(View::Placed(false, resource, desc)) if crate::texture::mapped_bytes(
@@ -3093,7 +3096,7 @@ impl State {
                     // slot shows what was uploaded then.)
                     if mapped <= host.texture_slot_mapped(index)
                         && !(only
-                            && !heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle)))
+                            && !heap.handle(index).is_some_and(|handle| host.texture_slot_has_contents(index, handle)))
                     {
                         if only {
                             let [uploaded, bytes, unmapped, as_before] = PASS_SOURCED.get();

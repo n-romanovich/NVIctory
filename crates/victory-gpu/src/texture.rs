@@ -929,8 +929,9 @@ pub(crate) fn upload(list: &HostList, resource: This, texture: &ID3D12Resource) 
         return;
     };
     list.defer_texture(staging.clone());
+    let force_room = FORCE_TILE_ROOM.get();
     list.defer_host(move || {
-        let waiting = on_demand.uploaded(staging.detiled.load(Relaxed), staging.memory as u64);
+        let waiting = on_demand.uploaded(staging.detiled.load(Relaxed), staging.memory as u64, force_room);
         staging.waiting.store(if waiting { crate::host::moment().max(1) } else { 0 }, Relaxed);
         // A texture picked by index has no staging buffer after this
         // upload: its slots are made due again by the texture pass.
@@ -938,6 +939,21 @@ pub(crate) fn upload(list: &HostList, resource: This, texture: &ID3D12Resource) 
             crate::descriptor::host::levels_waiting(staging.memory as u64);
         }
     });
+}
+
+thread_local! {
+    /// Set by `State::bake_sources_pass` during a `BakeMode::Full` upload pass
+    /// so levels-on-demand (`crate::tiles`) skin-bake sources always receive
+    /// tile mappings at submission time even if VRAM is near the texture line.
+    static FORCE_TILE_ROOM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(crate) fn set_force_tile_room(on: bool) {
+    FORCE_TILE_ROOM.set(on);
+}
+
+pub(crate) fn force_tile_room() -> bool {
+    FORCE_TILE_ROOM.get()
 }
 
 /// Levels on demand: the levels a list claimed for its zeros

@@ -7086,6 +7086,7 @@ impl Host {
         if beside {
             crate::descriptor::sync_end();
         }
+        crate::descriptor::remake_reshown();
         // The snapshots of the ranges shaders may write, if they were left
         // for now (`crate::shadow::wide_back`): the refreshes are done, the
         // lists have not gone to the card.

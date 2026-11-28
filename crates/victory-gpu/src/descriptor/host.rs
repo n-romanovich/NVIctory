@@ -1679,6 +1679,35 @@ impl HostHeap {
                 .is_some_and(Option::is_some)
     }
 
+    /// Whether host slot `index` was made from `handle`'s view AND actually
+    /// has contents to sample: for levels-on-demand (`crate::tiles`) textures,
+    /// returns `false` when `first_shown().is_none()` (zero levels have tiles
+    /// mapped, so shaders would sample all zeros).
+    pub(crate) fn texture_slot_has_contents(&self, index: u32, handle: u64) -> bool {
+        if !self.texture_slot_made_from(index, handle) {
+            return false;
+        }
+        let Some(view) = crate::descriptor::view(handle) else {
+            return true;
+        };
+        let texture = match view {
+            View::Placed(false, resource, desc) => crate::resource::texture_at_made(
+                u64::from(desc[10]) | u64::from(desc[11]) << 32,
+                &resource,
+            ),
+            View::Shader(texture, _) => Some(texture as crate::object::This),
+            _ => None,
+        };
+        if let Some(texture) = texture
+            && let Some(on_demand) = crate::resource::host_tiled(texture)
+            && let Some(tiled) = on_demand.tiled()
+            && tiled.first_shown().is_none()
+        {
+            return false;
+        }
+        true
+    }
+
     /// Levels on demand (`crate::tiles`): makes again the host slots of the
     /// placed textures whose first level with memory changed since the
     /// last call ([`levels_changed`]), each from the view it was made
@@ -1853,28 +1882,35 @@ impl HostHeap {
     const WAITING_A_PASS: usize = 128;
 
     pub(crate) fn texture_views_remade(&self) -> usize {
-        use std::sync::atomic::Ordering::Relaxed;
         if self.sampler {
             return 0;
         }
-        // The slots made again here are live slots of the heap the card
-        // reads, and the making is the layer's own, at a moment the title
-        // knows nothing of: a list already sent may be reading a slot while
-        // it is written (Direct3D 12 asks that a descriptor a submitted
-        // list reads is left alone until the list has run). Counted always;
-        // with `VICTORY_VIEWS_REMADE_QUIET=1` the pass is put off while a
-        // submission is in flight, and what is due stays due.
+        let starts = Self::take_reshown();
+        self.texture_views_remade_for(&starts)
+    }
+
+    /// Takes all pending `RESHOWN` addresses once so callers iterating multiple
+    /// heaps can broadcast the same slice to every live heap without the first
+    /// heap draining it from the rest.
+    pub(crate) fn take_reshown() -> Vec<u64> {
+        use std::sync::atomic::Ordering::Relaxed;
         let flying = crate::host::submissions_in_flight();
         if flying > 0 && views_remade_quiet() {
             if !RESHOWN.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
                 VIEWS_REMADE[2].fetch_add(1, Relaxed);
             }
+            return Vec::new();
+        }
+        std::mem::take(&mut *RESHOWN.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// Remakes host view slots on this heap for any placed texture in `starts`.
+    pub(crate) fn texture_views_remade_for(&self, starts: &[u64]) -> usize {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.sampler || starts.is_empty() {
             return 0;
         }
-        let starts = std::mem::take(&mut *RESHOWN.lock().unwrap_or_else(|e| e.into_inner()));
-        if starts.is_empty() {
-            return 0;
-        }
+        let flying = crate::host::submissions_in_flight();
         let slots: Vec<u32> = {
             let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
             starts.iter().flat_map(|&start| placed.slots_at(start)).collect()

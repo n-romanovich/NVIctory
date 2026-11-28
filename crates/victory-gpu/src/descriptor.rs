@@ -1074,6 +1074,27 @@ fn wait_for(resource: usize, handle: u64) {
     }
 }
 
+/// Levels on demand (`crate::tiles`): remakes descriptor slots for placed
+/// textures whose first mapped mip level changed during this submission's
+/// `UpdateTileMappings` callbacks, before `ExecuteCommandLists` runs so
+/// same-submission draws (such as skin-bake draws) never sample an unmapped
+/// `MostDetailedMip = 0`.
+#[cfg(windows)]
+pub(crate) fn remake_reshown() {
+    let starts = host::HostHeap::take_reshown();
+    if starts.is_empty() {
+        return;
+    }
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    for &(_, _, at) in heaps.iter() {
+        // SAFETY: registered heaps are live (removed when dropped).
+        let heap = unsafe { &*(at as *const Heap) };
+        if let Some(Some(host)) = heap.host.get() {
+            host.texture_views_remade_for(&starts);
+        }
+    }
+}
+
 /// Makes the host slots that waited for a texture's host copy, for the
 /// textures made since the last call. Called before a submission runs, by
 /// the thread that submits: a slot is read when a list runs.
