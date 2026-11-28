@@ -8977,6 +8977,22 @@ impl HostList {
                 _ => None,
             })
             .collect();
+        if parallel_refresh() && textures.len() >= 2 {
+            let left = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let jobs: Vec<Box<dyn FnOnce() + Send>> = textures
+                .into_iter()
+                .map(|staging| {
+                    let left = left.clone();
+                    Box::new(move || {
+                        if !staging.refresh_ahead() {
+                            left.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }) as Box<dyn FnOnce() + Send>
+                })
+                .collect();
+            crate::shadow::wide_run(jobs);
+            return left.load(std::sync::atomic::Ordering::Relaxed);
+        }
         textures.iter().filter(|staging| !staging.refresh_ahead()).count() as u64
     }
 

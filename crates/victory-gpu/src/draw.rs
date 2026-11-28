@@ -1059,13 +1059,12 @@ fn heap_recheck() -> bool {
 
 /// Whether a texture picked by index that a look found changed after its
 /// upload is looked at again in the next frame, not after
-/// `RECHECK_FRAMES[0]` (`VICTORY_RECHECK_SOON=1`; off by default). A
-/// texture whose bytes land in several pieces, or that the title keeps
-/// writing, was shown four frames behind at each change. (The AMD sibling
-/// repository's switch of that name, on by default there.)
+/// `RECHECK_FRAMES[0]` (`VICTORY_RECHECK_SOON=0` to disable; on by default).
+/// A texture whose bytes land in several pieces, or that the title keeps
+/// writing, was shown four frames behind at each change.
 fn recheck_soon() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_RECHECK_SOON").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RECHECK_SOON").is_none_or(|v| v != "0"))
 }
 
 /// Uploads of textures picked by index looked at again in the next frame
@@ -2651,17 +2650,32 @@ impl State {
             if sources.queued.contains(&index) {
                 continue;
             }
-            if host.texture_slot_has_contents(index, handle) {
-                sources.ready += 1;
-            } else if let Some(View::Placed(false, resource, desc)) = crate::descriptor::view(handle)
-                && crate::texture::mapped_bytes(
-                    (u64::from(desc[10]) | u64::from(desc[11]) << 32) as *const u8,
-                    crate::resource::placed_bytes(&resource).unwrap_or(1) as usize,
-                ) > 0
-            {
-                sources.unmade.push(index);
-            } else {
-                sources.other += 1;
+            match crate::descriptor::view(handle) {
+                Some(View::Placed(false, resource, desc)) => {
+                    let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+                    let len = crate::resource::placed_bytes(&resource).unwrap_or(1);
+                    if crate::texture::mapped_bytes(address as *const u8, len as usize) > 0 {
+                        // Always refresh mapped placed skin-bake sources: a 3-window
+                        // fingerprint misses middle mips (e.g. mip 2 / mip 1) when
+                        // DirectStorage streams higher LODs in and the title re-bakes
+                        // a character's skin with a lower MostDetailedMip.
+                        sources.unmade.push(index);
+                    } else if host.texture_slot_has_contents(index, handle) {
+                        sources.ready += 1;
+                    } else {
+                        sources.other += 1;
+                    }
+                }
+                Some(View::Shader(object, _)) if crate::resource::title_fills(object as This) => {
+                    sources.unmade.push(index);
+                }
+                _ => {
+                    if host.texture_slot_has_contents(index, handle) {
+                        sources.ready += 1;
+                    } else {
+                        sources.other += 1;
+                    }
+                }
             }
         }
         Some(sources)
@@ -2978,7 +2992,18 @@ impl State {
         // drains; `VICTORY_TEXTURE_CATCHUP=0` keeps the plain budget.
         static CATCHUP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let catchup = *CATCHUP.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_CATCHUP").is_none_or(|v| v != "0"));
-        let (per_frame, span) = if catchup && due.len() >= 1024 { (per_frame * 3, span * 3) } else { (per_frame, span) };
+        let ahead_fresh = matches!(into, Into::Ahead(_)) && !only && host.has_fresh_textures(frame);
+        let (per_frame, span) = if ahead_fresh {
+            // On the background heap worker, drain brand-new NULL textures
+            // briskly while flushing every 48 MiB / 40 ms to READY and
+            // yielding immediately on `make_way()`, without bursting so far
+            // ahead of GPU retirement that VRAM spikes past the room ceiling.
+            (per_frame * 4, span * 3)
+        } else if catchup && due.len() >= 1024 {
+            (per_frame * 3, span * 3)
+        } else {
+            (per_frame, span)
+        };
         // A run made early (`State::early_textures`) has a budget of its
         // own: its bytes on top of what the frame has spent so far.
         // (Not `most`: that is the longest wait between looks, used below.)
@@ -3041,7 +3066,9 @@ impl State {
             // One found changed by such a look is looked at again in the
             // next frame with `VICTORY_RECHECK_SOON=1` ([`recheck_soon`]).
             let mut again_in = RECHECK_FRAMES[0];
-            if let Some((at, len, print, looks, uploaded)) = host.texture_slot_checked(index) {
+            if !only
+                && let Some((at, len, print, looks, uploaded)) = host.texture_slot_checked(index)
+            {
                 if crate::texture::fingerprint(at, len) == print {
                     HEAP_TEXTURES_RECHECKED[0].fetch_add(1, Ordering::Relaxed);
                     match RECHECK_FRAMES.get(usize::from(looks) + 1) {
@@ -3092,16 +3119,10 @@ impl State {
                     continue;
                 }
                 if mapped < len {
-                    // (One of a bake draw's own is left so only if its host
-                    // slot shows what was uploaded then.)
-                    if mapped <= host.texture_slot_mapped(index)
-                        && !(only
-                            && !heap.handle(index).is_some_and(|handle| host.texture_slot_has_contents(index, handle)))
-                    {
-                        if only {
-                            let [uploaded, bytes, unmapped, as_before] = PASS_SOURCED.get();
-                            PASS_SOURCED.set([uploaded, bytes, unmapped, as_before + 1]);
-                        }
+                    // For a skin-bake draw's own pass (`only`), always upload
+                    // whatever pages are currently mapped so newly written mips
+                    // are never skipped by a stale mapped-byte count.
+                    if !only && mapped <= host.texture_slot_mapped(index) {
                         HEAP_TEXTURES_PARTLY[0].fetch_add(1, Ordering::Relaxed);
                         host.texture_slot_later(index, write, frame, most);
                         continue;
@@ -3262,9 +3283,14 @@ impl State {
             HEAP_TEXTURE_BYTES.fetch_add(bytes, Ordering::Relaxed);
             HEAP_TEXTURES.fetch_add(1, Ordering::Relaxed);
             match memory {
-                // Whole and uploaded: looked at again (see above).
+                // Whole and uploaded: looked at again (see above). If the
+                // sampled memory was all zeros (placeholder before DirectStorage
+                // or title fill), recheck on the very next frame.
                 Some((at, len)) => {
-                    let print = crate::texture::fingerprint(at, len);
+                    let (print, empty) = crate::texture::fingerprint_and_empty(at, len);
+                    if empty {
+                        again_in = 1;
+                    }
                     if again_in != RECHECK_FRAMES[0] {
                         HEAP_TEXTURES_SOON.fetch_add(1, Ordering::Relaxed);
                     }

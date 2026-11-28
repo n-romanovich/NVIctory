@@ -1572,7 +1572,7 @@ fn room_percent() -> u64 {
         std::env::var("VICTORY_TEXTURE_ROOM_PERCENT")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .map_or(94, |percent| percent.clamp(50, 97))
+            .map_or(96, |percent| percent.clamp(50, 97))
     })
 }
 

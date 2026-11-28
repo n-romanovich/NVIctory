@@ -271,12 +271,25 @@ fn worker() {
             }
         };
         let started = std::time::Instant::now();
-        {
-            let _pass = lock(&PASS);
-            let heap = heap.heap();
-            if let Some(host) = heap.host() {
-                let mut batch = Batch::new(heap);
-                crate::draw::State::heap_textures(crate::draw::Into::Ahead(&mut batch), heap, host);
+        for _ in 0..2 {
+            let before = crate::draw::HEAP_TEXTURES.load(Relaxed);
+            let more_fresh = {
+                let _pass = lock(&PASS);
+                let heap = heap.heap();
+                if let Some(host) = heap.host() {
+                    let mut batch = Batch::new(heap);
+                    crate::draw::State::heap_textures(crate::draw::Into::Ahead(&mut batch), heap, host);
+                    host.has_fresh_textures(crate::frame::current())
+                } else {
+                    false
+                }
+            };
+            if !more_fresh
+                || make_way()
+                || !crate::resource::room()
+                || crate::draw::HEAP_TEXTURES.load(Relaxed) == before
+            {
+                break;
             }
         }
         STATS[0].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);

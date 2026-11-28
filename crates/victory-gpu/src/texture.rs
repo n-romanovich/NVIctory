@@ -808,7 +808,8 @@ pub(crate) fn title_written(texture: &ID3D12Resource) -> bool {
 /// submission if the memory changed. Leaves the texture in the copy
 /// destination state.
 pub(crate) fn upload(list: &HostList, resource: This, texture: &ID3D12Resource) {
-    if host_wrote(resource as usize) || !list.first_use(resource as usize) {
+    let force_bake = FORCE_TILE_ROOM.get();
+    if host_wrote(resource as usize) || (!force_bake && !list.first_use(resource as usize)) {
         return;
     }
     let Some(staging) = staging(resource, texture) else {
@@ -846,7 +847,13 @@ pub(crate) fn upload(list: &HostList, resource: This, texture: &ID3D12Resource) 
     // at submission is left, and what it finds changed the next list that
     // samples the texture uploads (a frame late where every list of the
     // frame was recorded before that check).
-    if staging.uploaded.load(Relaxed) && !staging.dirty.load(Relaxed) {
+    // For a skin-bake draw (`force_tile_room()`), never defer a frame late:
+    // forget cached hash/partial state and record `CopyTextureRegion` now so
+    // the bake draw on this list always samples the latest title memory.
+    if force_bake {
+        staging.forget();
+        staging.dirty.store(true, Relaxed);
+    } else if staging.uploaded.load(Relaxed) && !staging.dirty.load(Relaxed) {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexSkipped, 1);
         list.defer_texture(staging);
@@ -1324,9 +1331,14 @@ impl Staging {
     /// Returns the bytes read.
     fn refresh_unlocked(&self, last: &mut Last, size: usize) -> usize {
         use std::sync::atomic::Ordering::Relaxed;
-        let read = with_read(size, |read| {
+        let mut whole = true;
+        let detiled = with_read(size, |read| {
             if !crate::host::read_into(self.memory, read) {
-                return false;
+                whole = false;
+                crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
+                if read.iter().all(|&b| b == 0) {
+                    return false;
+                }
             }
             let hash = blake3::hash(read);
             if last.hash != Some(hash) {
@@ -1335,13 +1347,13 @@ impl Staging {
             }
             true
         });
-        if read {
+        if whole {
             UNLOCKED[0].fetch_add(1, Relaxed);
             size
         } else {
             UNLOCKED[1].fetch_add(1, Relaxed);
             last.asked = 0;
-            0
+            if detiled { size } else { 0 }
         }
     }
 
@@ -1417,32 +1429,58 @@ pub(crate) fn staged_memory(resource: This) -> Option<(u64, u64)> {
 /// (a texture streams in whole mips; the small ones lie first). Read
 /// through the kernel, so pages not there count as zeros.
 pub(crate) fn fingerprint(at: u64, len: u64) -> u64 {
-    const WINDOW: usize = 16 << 10;
+    fingerprint_and_empty(at, len).0
+}
+
+/// Like [`fingerprint`], also returning whether every sampled byte was zero
+/// (indicating an unfilled placeholder texture that should be rechecked on the
+/// very next frame instead of waiting `RECHECK_FRAMES[0]`).
+pub(crate) fn fingerprint_and_empty(at: u64, len: u64) -> (u64, bool) {
+    const WINDOW: usize = 4 << 10;
     thread_local! {
         static READ: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
     }
     let len = len as usize;
     let mut hasher = blake3::Hasher::new();
+    let mut any_nonzero = false;
     READ.with(|read| {
         let mut read = read.borrow_mut();
-        read.resize(3 * WINDOW, 0);
+        read.resize(6 * WINDOW, 0);
         let mut take = |from: usize, bytes: usize| {
             read[..bytes].fill(0);
             crate::host::copy_mapped(read.as_mut_ptr(), (at as usize + from) as *const u8, bytes, false);
+            if !any_nonzero && read[..bytes].iter().any(|&b| b != 0) {
+                any_nonzero = true;
+            }
             hasher.update(&read[..bytes]);
         };
-        if len <= 3 * WINDOW {
+        if len <= 6 * WINDOW {
             take(0, len);
         } else {
-            take(0, WINDOW);
-            take((len / 2) & !0xfff, WINDOW);
-            take(len - WINDOW, WINDOW);
+            // Sample mip-tail start (0), common console mip boundaries (64 KiB,
+            // 128 KiB, 256 KiB where mip 2 / mip 1 stream in), midpoint, and end.
+            let mut offsets = [
+                0usize,
+                64 << 10,
+                128 << 10,
+                256 << 10,
+                (len / 2) & !0xfff,
+                len - WINDOW,
+            ];
+            offsets.sort_unstable();
+            let mut last_end = 0usize;
+            for off in offsets {
+                if off + WINDOW <= len && off >= last_end {
+                    take(off, WINDOW);
+                    last_end = off + WINDOW;
+                }
+            }
         }
     });
     let hash = hasher.finalize();
     let mut first = [0u8; 8];
     first.copy_from_slice(&hash.as_bytes()[..8]);
-    u64::from_le_bytes(first) | 1
+    (u64::from_le_bytes(first) | 1, !any_nonzero)
 }
 
 /// Whether a title texture has a staging buffer: a list recorded its

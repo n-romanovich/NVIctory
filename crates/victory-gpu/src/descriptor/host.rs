@@ -565,9 +565,9 @@ pub(crate) static PAGE_WRITES: [std::sync::atomic::AtomicU64; 4] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// Frames from the pass that takes a written range to the look at its
-/// slots: the levels of one texture arrive in a few requests, and a look
-/// two frames on takes those of the next frame with it.
-const PAGE_WRITE_AFTER: u64 = 2;
+/// slots: 0 so DirectStorage-completed textures are uploaded immediately
+/// on the current pass without leaving stale/corrupted data for 2 frames.
+const PAGE_WRITE_AFTER: u64 = 0;
 
 /// The bytes of a write the guards do not see are in title memory `[at,
 /// at + len)`: the placed textures there changed with no descriptor
@@ -728,6 +728,10 @@ struct Waiting {
     /// Looks in a row that found nothing to upload (its memory not mapped,
     /// or no more of it than at the last upload).
     looks: u8,
+    /// Shortest-Job-First size tier for `fresh` NULL slots:
+    /// 0 (`<= 6 MiB`, covering all up to 2K BC7 character heads),
+    /// 1 (`> 6 MiB`, giant 4K background/terrain textures).
+    size_tier: u8,
     /// Bytes of its memory that were mapped when it was last uploaded
     /// without all of it there; 0: not uploaded yet.
     mapped: u64,
@@ -762,12 +766,23 @@ impl TextureQueue {
     /// the host slot from a view the queue may hold already, which then
     /// stays as it is.
     fn written(&mut self, index: u32, frame: u64, due: u64, seen: bool) {
+        self.written_sized(index, frame, due, seen, 0);
+    }
+
+    /// Same as [`TextureQueue::written`], recording the texture's byte size
+    /// so `fresh` NULL uploads serve smaller textures (character faces/skin,
+    /// eyes, clothes, low mips) ahead of giant 8-16 MiB background textures.
+    fn written_sized(&mut self, index: u32, frame: u64, due: u64, seen: bool, bytes: u64) {
         if seen && self.slots.contains_key(&index) {
             return;
         }
         self.writes += 1;
         let write = self.writes;
-        self.slots.insert(index, Waiting { due, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0) });
+        let size_tier = u8::from(bytes > (6 << 20));
+        self.slots.insert(
+            index,
+            Waiting { due, written: frame, write, looks: 0, size_tier, mapped: 0, checked: (0, 0, 0, 0, 0) },
+        );
     }
 
     fn remove(&mut self, index: u32) {
@@ -776,35 +791,74 @@ impl TextureQueue {
 
     /// Up to `max` slots due at `frame`, each with its write number, in
     /// the order to serve them:
-    /// - first the ones looked at before (their memory was not mapped, or
-    ///   only part of it): the look is a query, and memory that has
-    ///   arrived since is what the title streamed in last;
-    /// - then the others, the newest write first and the oldest next, in
-    ///   turns: slot order served the low slots of a backlog of
-    ///   25,000-40,000 while the textures of the shot on screen waited
-    ///   (run 52: 98% of the drawn pixels had no colour texture in the
-    ///   first 3D frames).
+    /// - first `fresh` (`looks == 0 && mapped == 0`), ordered by size tier
+    ///   (`<= 512 KiB`, then `<= 2 MiB`, then `> 2 MiB`), and within each
+    ///   tier alternating newest write first and oldest next: these slots
+    ///   currently hold a null view (rendering pitch black), and serving
+    ///   small/medium textures before 8-16 MiB background textures eliminates
+    ///   thousands of pitch-black character surfaces in a single pass;
+    /// - next `unmapped` (`looks > 0 && mapped == 0`), newest first: still
+    ///   null on screen, waiting for their memory to arrive;
+    /// - last `partly` (`mapped > 0`), newest first: already showing valid
+    ///   contents on screen (partial mips or `RECHECK_FRAMES` rechecks).
+    ///
+    /// When `fresh` alone exceeds `max`, up to `max / 8` is still reserved
+    /// for each of `unmapped` and `partly` so neither tier can starve.
     fn due(&self, frame: u64, max: usize) -> Vec<(u32, u64)> {
-        let mut again: Vec<(u64, u32, u64)> = Vec::new();
-        let mut fresh: Vec<(u64, u32, u64)> = Vec::new();
+        let mut fresh: [Vec<(u64, u32, u64)>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+        let mut unmapped: Vec<(u64, u32, u64)> = Vec::new();
+        let mut partly: Vec<(u64, u32, u64)> = Vec::new();
         for (&index, w) in self.slots.iter().filter(|(_, w)| w.due <= frame) {
-            let class = if w.looks > 0 || w.mapped > 0 { &mut again } else { &mut fresh };
+            let class = if w.mapped > 0 {
+                &mut partly
+            } else if w.looks > 0 {
+                &mut unmapped
+            } else {
+                &mut fresh[usize::from(w.size_tier.min(2))]
+            };
             class.push((w.written, index, w.write));
         }
         // By the number of the write, counted over the run.
         let newest_first = |a: &(u64, u32, u64), b: &(u64, u32, u64)| b.2.cmp(&a.2);
-        again.sort_unstable_by(newest_first);
-        fresh.sort_unstable_by(newest_first);
-        let mut order: Vec<(u32, u64)> = again.iter().map(|&(_, index, write)| (index, write)).collect();
-        let (mut new, mut old) = (0, fresh.len());
-        while new < old && order.len() < max {
-            order.push((fresh[new].1, fresh[new].2));
-            new += 1;
-            if new < old && order.len() < max {
-                old -= 1;
-                order.push((fresh[old].1, fresh[old].2));
-            }
+        for tier in &mut fresh {
+            tier.sort_unstable_by(newest_first);
         }
+        unmapped.sort_unstable_by(newest_first);
+        partly.sort_unstable_by(newest_first);
+        let fresh_total = fresh[0].len() + fresh[1].len() + fresh[2].len();
+        let reserve_each = max / 8;
+        let reserve_unmapped = unmapped.len().min(reserve_each);
+        let reserve_partly = partly.len().min(reserve_each);
+        let fresh_cap = max.saturating_sub(reserve_unmapped + reserve_partly);
+        let mut order: Vec<(u32, u64)> = Vec::with_capacity(max.min(fresh_total + unmapped.len() + partly.len()));
+        let mut cursors = [(0usize, fresh[0].len()), (0, fresh[1].len()), (0, fresh[2].len())];
+        let push_fresh = |order: &mut Vec<(u32, u64)>, cursors: &mut [(usize, usize); 3], cap: usize| {
+            for (tier, (new, old)) in fresh.iter().zip(cursors.iter_mut()) {
+                while *new < *old && order.len() < cap {
+                    order.push((tier[*new].1, tier[*new].2));
+                    *new += 1;
+                    if *new < *old && order.len() < cap {
+                        *old -= 1;
+                        order.push((tier[*old].1, tier[*old].2));
+                    }
+                }
+            }
+        };
+        push_fresh(&mut order, &mut cursors, fresh_cap);
+        let unmapped_cap = max.saturating_sub(reserve_partly);
+        for &(_, index, write) in &unmapped {
+            if order.len() >= unmapped_cap {
+                break;
+            }
+            order.push((index, write));
+        }
+        for &(_, index, write) in &partly {
+            if order.len() >= max {
+                break;
+            }
+            order.push((index, write));
+        }
+        push_fresh(&mut order, &mut cursors, max);
         order.truncate(max);
         order
     }
@@ -923,7 +977,7 @@ impl TextureQueue {
         self.writes += 1;
         let write = self.writes;
         let due = self.slots.get(&index).map_or(due, |w| w.due.min(due));
-        self.slots.insert(index, Waiting { due, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0) });
+        self.slots.insert(index, Waiting { due, written: frame, write, looks: 0, size_tier: 0, mapped: 0, checked: (0, 0, 0, 0, 0) });
     }
 
     /// Bytes of slot `index`'s memory that were mapped at its last upload
@@ -1488,6 +1542,16 @@ impl HostHeap {
         (if max == 0 { Vec::new() } else { textures.due(frame, max) }, textures.census(frame))
     }
 
+    /// Whether any never-looked-at (`fresh`, currently null on screen) slot
+    /// is due at `frame`.
+    pub(crate) fn has_fresh_textures(&self, frame: u64) -> bool {
+        let textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+        textures
+            .slots
+            .values()
+            .any(|w| w.due <= frame && w.looks == 0 && w.mapped == 0)
+    }
+
     /// See [`TextureQueue::requeue`].
     pub(crate) fn texture_slots_requeue(&self, indices: &[u32], frame: u64) {
         self.textures.lock().unwrap_or_else(|e| e.into_inner()).requeue(indices, frame);
@@ -2037,7 +2101,12 @@ impl HostHeap {
     /// The queue's part of a write of title slot `index` in `frame`:
     /// `texture`, whether it now holds a view of a texture the title may
     /// fill; `seen` as for [`HostHeap::note_buffer`].
+    #[cfg(test)]
     fn queue_texture(&self, index: u32, texture: bool, seen: bool, frame: u64) {
+        self.queue_texture_sized(index, texture.then_some(0), seen, frame);
+    }
+
+    fn queue_texture_sized(&self, index: u32, texture_bytes: Option<u64>, seen: bool, frame: u64) {
         if PUBLISHING.get() {
             return;
         }
@@ -2050,14 +2119,16 @@ impl HostHeap {
         // up to date.
         let read_now = seen && stamp == now | TABLED_READ;
         let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
-        if texture && !read_now {
+        if let Some(bytes) = texture_bytes
+            && !read_now
+        {
             let due = if lately && !seen {
                 TABLED_WRITES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 frame + TABLED_GRACE
             } else {
                 0
             };
-            textures.written(index, frame, due, seen);
+            textures.written_sized(index, frame, due, seen, bytes);
         } else {
             textures.remove(index);
         }
@@ -2092,18 +2163,18 @@ impl HostHeap {
         // picks by a computed index are neither made, if placed, nor
         // uploaded): slots written with a placed texture view, and with a
         // view of a texture object.
-        let texture = match view {
+        let texture_bytes = match view {
             Some(View::Placed(false, resource, _)) if resource[0] != 1 => {
                 PLACED_TEXTURE_SLOTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                true
+                Some(crate::resource::placed_bytes(resource).unwrap_or(0))
             }
             Some(View::Shader(r, _)) if crate::resource::buffer_bytes(*r as crate::object::This).is_none() => {
                 OBJECT_TEXTURE_SLOTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                true
+                Some(0)
             }
-            _ => false,
+            _ => None,
         };
-        self.queue_texture(index, texture, seen, crate::frame::current());
+        self.queue_texture_sized(index, texture_bytes, seen, crate::frame::current());
         // The memory a placed texture view describes. Not for a slot
         // tables read (thousands of writes a frame, each read by its
         // draw): no pass looks at it, and the same texture's view in a
@@ -4697,19 +4768,23 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
             q.later(17, w17, frame, 4);
             assert!(!q.due(frame + wait - 1, 100).iter().any(|d| d.0 == 17));
             frame += wait;
-            // Due again, and ahead of every slot never looked at.
-            assert_eq!(q.due(frame, 100)[0].0, 17);
+            // Due again, behind never-looked-at null slots (`fresh`) so
+            // newly written textures are never starved by rechecks.
+            assert!(q.due(frame, 100).iter().any(|d| d.0 == 17));
+            assert_eq!(q.due(frame, 100).last().unwrap().0, 17);
         }
         assert_eq!(q.census(9)[2], 1);
         q.done(17, w17);
         assert!(!q.due(u64::MAX, 100).iter().any(|d| d.0 == 17));
-        // Uploaded with part of its memory there: kept, with what was there.
+        // Uploaded with part of its memory there: kept, with what was there,
+        // and scheduled behind null slots (`fresh`).
         let w16 = write(&q, 16);
         q.partly(16, w16, 12, 4096);
         assert_eq!(q.mapped(16), 4096);
-        assert_eq!(q.due(12, 100)[0].0, 16);
+        assert_eq!(q.due(12, 100).last().unwrap().0, 16);
         // The title writes slot 16 again while the pass works on it: what
-        // the pass then says about the old write changes nothing.
+        // the pass then says about the old write changes nothing, and as a
+        // fresh newest write it moves straight to the front.
         q.written(16, 13, 0, false);
         q.done(16, w16);
         q.later(16, w16, 13, 4);
@@ -4934,10 +5009,9 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
         // Under it, counted only: it stays out of the queue.
         assert_eq!(heap.slots_written_under(&written, 60, false), [1, 1, 0]);
         assert_eq!(slots(u64::MAX), []);
-        // Under it, asked for: due two frames on, not before.
+        // Under it, asked for: due immediately on the same frame (`PAGE_WRITE_AFTER == 0`).
         assert_eq!(heap.slots_written_under(&written, 60, true), [1, 1, 1]);
-        assert_eq!(slots(61), []);
-        assert_eq!(slots(62), [1]);
+        assert_eq!(slots(60), [1]);
     }
 
     /// A slot whose texture was uploaded ahead shows it when it is

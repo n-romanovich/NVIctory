@@ -1204,23 +1204,35 @@ fn into_destination(
     len: usize,
     fill: impl FnOnce(&mut [u8]) -> Result<usize, HRESULT>,
 ) -> Result<(), HRESULT> {
+    // Stage decompression (especially multi-millisecond BCPack/zlib decodes)
+    // into a thread-local buffer before copying into live title memory so GPU
+    // texture passes never observe torn mid-decode BC7 blocks.
+    thread_local! {
+        static STAGE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
     if request.options & PAGE_DESTINATION == 0 {
-        // Opens the guarded blocks and tells the GPU side a placed texture
-        // there changes. `fill` writes from user mode (a file read is read
-        // beside first, see `execute`), so a block guarded again meanwhile
-        // faults into the guard instead of failing the write.
-        victory_gpu::kernel_will_write(request.destination as usize, len);
-        // SAFETY: the title's destination holds `destination_size` bytes, at
-        // least `len`, and nothing else writes it until completion.
-        let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
-        let filled = fill(out).map(drop);
-        // Said again now that the bytes are there (upstream's c75fdba holds
-        // the blocks open over the read and marks them once more at its
-        // end): a copy or a texture pass that took the memory while the
-        // read was under way took what was there before. Counted; acted on
-        // only with `VICTORY_PAGE_WRITES=all`.
-        victory_gpu::title_memory_written(request.destination as usize, len, false);
-        return filled;
+        return STAGE.with(|cell| {
+            let mut stage = cell.borrow_mut();
+            stage.resize(len, 0);
+            let filled = fill(&mut stage[..len]);
+            let written = match filled {
+                Ok(n) => n.min(len),
+                Err(e) => return Err(e),
+            };
+            // Opens the guarded blocks and tells the GPU side a placed texture
+            // there changes.
+            victory_gpu::kernel_will_write(request.destination as usize, len);
+            // SAFETY: the title's destination holds `destination_size` bytes, at
+            // least `len`, and nothing else writes it until completion.
+            let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), written) };
+            out.copy_from_slice(&stage[..written]);
+            victory_gpu::title_memory_written(request.destination as usize, len, false);
+            if stage.capacity() > (16 << 20) {
+                stage.clear();
+                stage.shrink_to_fit();
+            }
+            Ok(())
+        });
     }
     let offset = (request.page_offset & 0xffff) as usize;
     // SAFETY: the title passes a page number per 64 KiB of destination,
@@ -1231,18 +1243,27 @@ fn into_destination(
             (offset + len).div_ceil(PAGE),
         )
     };
-    // Consecutive pages of one allocation (the usual case): written in
-    // place through one view.
+    // Consecutive pages of one allocation (the usual case): decode into the
+    // thread-local staging buffer first, then copy in one burst through the
+    // page window so the GPU never reads half-decoded blocks.
     if let Some(mut window) = super::xmem::page_window(pages, offset, len) {
-        let filled = fill(window.bytes()).map(drop);
-        drop(window);
-        // The title maps pages where the card reads them and has them
-        // filled afterwards: the GPU side's copies of those addresses
-        // learn of the bytes only from this (upstream c75fdba, fork PR
-        // #571). After a decode that failed part way too: what it wrote
-        // is there.
-        super::xmem::pages_written(pages, offset, len);
-        return filled;
+        return STAGE.with(|cell| {
+            let mut stage = cell.borrow_mut();
+            stage.resize(len, 0);
+            let filled = fill(&mut stage[..len]);
+            let written = match filled {
+                Ok(n) => n.min(len),
+                Err(e) => return Err(e),
+            };
+            window.bytes()[..written].copy_from_slice(&stage[..written]);
+            drop(window);
+            super::xmem::pages_written(pages, offset, len);
+            if stage.capacity() > (16 << 20) {
+                stage.clear();
+                stage.shrink_to_fit();
+            }
+            Ok(())
+        });
     }
     let mut data = vec![0; len];
     let n = fill(&mut data)?;
