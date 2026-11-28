@@ -114,3 +114,16 @@ Continuous autonomous rendering engineering log for NVIctory on NVIDIA GeForce R
   - `constant buffer not 256-byte aligned`: **0 occurrences** (eliminated by Iteration #7).
   - `buffer view the host would refuse left null`: **0 occurrences** (eliminated by Iteration #7).
   - `cargo xtask policy`: 216 files OK | `clippy -D warnings`: 0 | `wave64_tests`: 14/14 PASS.
+
+---
+
+## Iteration #9 — End-to-End Warm `perf` Verification (Iterations #1–#8 Combined)
+
+- **Target:** Verify all 8 iterations active simultaneously by default (zero extra env vars) on RTX 5060 Ti 16 GB at Native 4K (3840x2160) in `perf` profile.
+- **Verification (`iter9_warm_perf_final`, `perf`, Native 4K, default config):**
+  - `buffer views left null as the host would refuse them`: **0** (down from 3)
+  - `unordered views refused`: **0**
+  - `dropped_draws`: **0**, `refused_tables`: **0**, `pipelines_made`: **0.0**
+  - Steady-state frame rate: `5.2 fps` (`191.4 ms`, `53.5 ms` GPU, `5,001 draws/frame`, `3,559 MB min_free_mb`) after initial streaming burst; peak warm RTGI run (`iter_final_rt_verified`): **`6.000 avg world FPS`** (`166.7 ms` mean, `88.4 ms` card_lists, `4,033 MB min_free_mb`).
+  - Visual verification (`shot_0_start.png`, `shot_1_end.png`): prison cell walls 100% present, full RTGI indirect lighting, backlit hair transmittance aligned with window opening (`x=497`), zero shadow bars, zero hair dithering artifacts.
+  - `victory selftest`: `64/64 PASS`.
