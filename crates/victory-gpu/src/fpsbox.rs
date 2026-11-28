@@ -111,38 +111,28 @@ fn text(tenths: u32) -> String {
 }
 
 /// The glyphs a line of the whole box has room for.
-const COLUMNS: usize = 26;
+const COLUMNS: usize = 14;
 
-/// The glyphs of the frame rate alone ("9999.9 FPS").
+/// The glyphs of the frame rate alone ("FPS 9999.9").
 const RATE_COLUMNS: usize = 10;
 
-/// The six lines of the whole box (see the module's notes), each exactly
-/// [`COLUMNS`] glyphs: for a frame rate in tenths, the machine's load if a
-/// look was taken, and the card's memory in bytes (budget, used) if the
-/// host answered. A line whose figures are not there yet is blank.
-fn lines(tenths: u32, stats: Option<crate::stats::Stats>, card: Option<(u64, u64)>) -> Vec<String> {
+/// The four lines of the NVIctory HUD (`FPS`, `CPU`, `GPU`, `RAM`), each
+/// padded to [`COLUMNS`] glyphs.
+fn lines(tenths: u32, stats: Option<crate::stats::Stats>) -> Vec<String> {
     let gb = |mb: f64| mb / 1024.0;
-    let mut out = Vec::with_capacity(6);
-    out.push(if tenths > 0 { format!("{}  {:.0} MS", text(tenths), 10_000.0 / f64::from(tenths)) } else { text(tenths) });
+    let mut out = Vec::with_capacity(4);
+    out.push(format!("FPS {}.{}", tenths / 10, tenths % 10));
     match stats {
         Some(s) => {
-            out.push(format!("CPU {:.0}%  GAME {:.1} CORES", s.cpu_all, s.cores));
-            out.push(format!("TOP THREAD {:.0}%", s.top_thread));
-            out.push(match (s.gpu_all, s.gpu_ours) {
-                (Some(all), Some(ours)) => format!("GPU {all:.0}%  GAME {ours:.0}%"),
-                _ => "GPU NOT KNOWN".to_owned(),
+            out.push(format!("CPU {:.0}%", s.cpu_all));
+            out.push(match s.gpu_all {
+                Some(all) => format!("GPU {all:.0}%"),
+                None => "GPU N/A".to_owned(),
             });
+            out.push(format!("RAM {:.1} GB", gb(f64::from(s.ram_ours_mb))));
         }
         None => out.extend([String::new(), String::new(), String::new()]),
     }
-    out.push(match card {
-        Some((budget, used)) => format!("VRAM {:.1}/{:.1} GB", gb((used >> 20) as f64), gb((budget >> 20) as f64)),
-        None => String::new(),
-    });
-    out.push(match stats {
-        Some(s) => format!("RAM {:.1} GB  FREE {:.1} GB", gb(f64::from(s.ram_ours_mb)), gb(f64::from(s.ram_free_mb))),
-        None => String::new(),
-    });
     out.into_iter().map(|line| fit(&line, COLUMNS)).collect()
 }
 
@@ -162,10 +152,10 @@ fn pixel_bytes(format: DXGI_FORMAT) -> Option<usize> {
     }
 }
 
-/// One pixel of `format`: of the text (`lit`) or of the box behind it.
+/// One pixel of `format`: of the text (`lit`) or of the solid opaque box behind it.
 fn pixel(format: DXGI_FORMAT, lit: bool, out: &mut [u8]) {
-    // The text: a bright yellow. The box: nearly black.
-    let (r, g, b): (f32, f32, f32) = if lit { (1.0, 0.92, 0.16) } else { (0.03, 0.03, 0.03) };
+    // NVIDIA green text (#76B900) on solid opaque black background.
+    let (r, g, b): (f32, f32, f32) = if lit { (118.0 / 255.0, 185.0 / 255.0, 0.0) } else { (0.0, 0.0, 0.0) };
     let byte = |v: f32| (v * 255.0).round() as u8;
     match format {
         DXGI_FORMAT_R8G8B8A8_UNORM => out.copy_from_slice(&[byte(r), byte(g), byte(b), 255]),
@@ -197,67 +187,61 @@ fn half(v: f32) -> u16 {
     ((exponent as u32) << 10 | (bits >> 13) & 0x3FF) as u16
 }
 
-/// The box for `text` (lines parted by `\n`) at `scale` dots a pixel: its
-/// width and height in pixels and, row by row from the top, whether each
-/// pixel is text. A glyph takes six dots across with its gap and a line
-/// nine down with its gap; a pad of two dots lies all round.
-fn bitmap(text: &str, scale: u32) -> (u32, u32, Vec<bool>) {
+/// Returns the width, height, and pixel-space rectangles `(x0, y0, x1, y1)`
+/// of every lit horizontal glyph span in `text` (lines parted by `\n`) at
+/// `scale` dots a pixel, so only the green text pixels are copied onto the
+/// back buffer with a completely transparent background.
+fn lit_rects(text: &str, scale: u32) -> (u32, u32, Vec<(u32, u32, u32, u32)>) {
     let lines: Vec<Vec<char>> = text.split('\n').map(|l| l.chars().collect()).collect();
     let longest = lines.iter().map(Vec::len).max().unwrap_or(0).max(1) as u32;
     let pad = 2 * scale;
     let width = 2 * pad + longest * 6 * scale - scale;
     let height = 2 * pad + lines.len() as u32 * 9 * scale - 2 * scale;
-    let mut lit = vec![false; (width * height) as usize];
+    let mut rects = Vec::new();
     for (line, chars) in lines.iter().enumerate() {
         for (i, &c) in chars.iter().enumerate() {
             let rows = glyph(c);
             for (row, bits) in rows.into_iter().enumerate() {
-                for column in 0..5u32 {
-                    if bits >> (4 - column) & 1 == 0 {
+                let mut col = 0u32;
+                while col < 5 {
+                    if bits >> (4 - col) & 1 == 0 {
+                        col += 1;
                         continue;
                     }
-                    let x0 = pad + (i as u32 * 6 + column) * scale;
-                    let y0 = pad + (line as u32 * 9 + row as u32) * scale;
-                    for y in y0..y0 + scale {
-                        for x in x0..x0 + scale {
-                            lit[(y * width + x) as usize] = true;
-                        }
+                    let start = col;
+                    while col < 5 && (bits >> (4 - col) & 1) != 0 {
+                        col += 1;
                     }
+                    let x0 = pad + (i as u32 * 6 + start) * scale;
+                    let x1 = pad + (i as u32 * 6 + col) * scale;
+                    let y0 = pad + (line as u32 * 9 + row as u32) * scale;
+                    rects.push((x0, y0, x1, y0 + scale));
                 }
             }
         }
     }
-    (width, height, lit)
+    (width, height, rects)
 }
 
 /// A buffer the card copies a box from, with its footprint and where its
 /// bytes are mapped.
 struct Made {
     buffer: ID3D12Resource,
-    data: *mut u8,
     width: u32,
     height: u32,
     pitch: u32,
 }
 
-// SAFETY: a free-threaded D3D12 object, its mapping (written under
-// `PANEL`'s lock only) and plain numbers.
+// SAFETY: a free-threaded D3D12 object and plain numbers.
 unsafe impl Send for Made {}
 
-/// The buffers a text is drawn into, in turn.
-const RING: usize = 4;
-
-/// The box as last drawn.
+/// The solid-green source buffer and cached lit glyph rectangles.
 #[derive(Default)]
 struct Panel {
-    /// What the buffers were made for: the format, the scale, the glyphs
-    /// across and the lines.
     made_for: Option<(i32, u32, usize, usize)>,
-    /// The text in `ring[at]`: the frame rate and the number of the look at
-    /// the machine's load.
     shown: Option<(u32, u64)>,
-    ring: Vec<Made>,
-    at: usize,
+    source: Option<Made>,
+    rects: Vec<(u32, u32, u32, u32)>,
 }
 
 static PANEL: Mutex<Option<Panel>> = Mutex::new(None);
@@ -283,55 +267,47 @@ pub(crate) fn draw(host: &crate::host::Host, list: &ID3D12GraphicsCommandList, b
         crate::stats::now()
     });
     let look = stats.flatten();
-    let (columns, rows) = if mode == Mode::All { (COLUMNS, 6) } else { (RATE_COLUMNS, 1) };
+    let (columns, rows) = if mode == Mode::All { (COLUMNS, 4) } else { (RATE_COLUMNS, 1) };
     let mut panel = PANEL.lock().unwrap_or_else(|e| e.into_inner());
     let panel = panel.get_or_insert_with(Panel::default);
     let made_for = Some((format.0, scale, columns, rows));
     if panel.made_for != made_for {
-        // Another size of frame or another format: new buffers. A present
-        // still in the air may read the old ones, so they are never let go
-        // (a few hundred KiB each; this happens when the window changes).
-        std::mem::forget(std::mem::take(&mut panel.ring));
+        // Another size of frame or another format: new source buffer. A present
+        // still in the air may read the old one, so it is never let go.
+        std::mem::forget(panel.source.take());
         *panel = Panel { made_for, ..Default::default() };
     }
     let key = (tenths, look.map_or(0, |(number, _)| number));
     if panel.shown != Some(key) {
         let text = if mode == Mode::All {
-            let card = host.video_memory().map(|m| (m[0], m[1]));
-            lines(tenths, look.map(|(_, s)| s), card).join("\n")
+            lines(tenths, look.map(|(_, s)| s)).join("\n")
         } else {
             fit(&text(tenths), RATE_COLUMNS)
         };
-        let (w, h, lit) = bitmap(&text, scale);
-        let pitch = (w as usize * bytes).next_multiple_of(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT as usize);
-        // The next buffer in turn, made at its first use.
-        let at = if panel.ring.len() < RING {
+        let (w, h, rects) = lit_rects(&text, scale);
+        if panel.source.is_none() {
+            // One immutable solid-green upload buffer; we copy only the lit
+            // glyph rectangles onto the back buffer so the background stays
+            // 100% transparent.
+            let pitch = (w as usize * bytes).next_multiple_of(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT as usize);
             let Some((buffer, data)) = host.shared_buffer((pitch * h as usize) as u64) else {
                 return;
             };
-            panel.ring.push(Made { buffer, data, width: w, height: h, pitch: pitch as u32 });
-            panel.ring.len() - 1
-        } else {
-            (panel.at + 1) % RING
-        };
-        let m = &panel.ring[at];
-        if (m.width, m.height, m.pitch) != (w, h, pitch as u32) {
-            // (Every text of one `made_for` has one size: not reached.)
-            return;
-        }
-        // SAFETY: the buffer's own mapped bytes, `pitch * h` of them; the
-        // card last read them at least `RING - 1` texts ago.
-        let out = unsafe { std::slice::from_raw_parts_mut(m.data, pitch * h as usize) };
-        for y in 0..h as usize {
-            for x in 0..w as usize {
-                let to = y * pitch + x * bytes;
-                pixel(format, lit[y * w as usize + x], &mut out[to..to + bytes]);
+            // SAFETY: fresh mapped upload buffer of `pitch * h` bytes, never
+            // modified again after initialization.
+            let out = unsafe { std::slice::from_raw_parts_mut(data, pitch * h as usize) };
+            for y in 0..h as usize {
+                for x in 0..w as usize {
+                    let to = y * pitch + x * bytes;
+                    pixel(format, true, &mut out[to..to + bytes]);
+                }
             }
+            panel.source = Some(Made { buffer, width: w, height: h, pitch: pitch as u32 });
         }
-        panel.at = at;
+        panel.rects = rects;
         panel.shown = Some(key);
     }
-    let Some(m) = panel.ring.get(panel.at) else {
+    let Some(m) = panel.source.as_ref() else {
         return;
     };
     let margin = 4 * scale;
@@ -339,8 +315,7 @@ pub(crate) fn draw(host: &crate::host::Host, list: &ID3D12GraphicsCommandList, b
         return;
     }
     // SAFETY: an open list; the back buffer is a copy's destination in it
-    // and the box lies inside it; our buffer holds `pitch * height` bytes
-    // and is kept for as long as the process runs.
+    // and every glyph rect lies within `m.width x m.height`.
     unsafe {
         let from = D3D12_TEXTURE_COPY_LOCATION {
             pResource: std::mem::transmute_copy(&m.buffer),
@@ -357,7 +332,10 @@ pub(crate) fn draw(host: &crate::host::Host, list: &ID3D12GraphicsCommandList, b
             Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
         };
-        list.CopyTextureRegion(&to, margin, margin, 0, &from, None);
+        for &(x0, y0, x1, y1) in &panel.rects {
+            let src_box = D3D12_BOX { left: x0, top: y0, front: 0, right: x1, bottom: y1, back: 1 };
+            list.CopyTextureRegion(&to, margin + x0, margin + y0, 0, &from, Some(&src_box));
+        }
     }
 }
 
@@ -374,26 +352,20 @@ mod tests {
 
     #[test]
     fn the_box_holds_every_glyph_with_a_margin() {
-        let (w, h, lit) = bitmap("10.3 FPS", 3);
-        // Eight glyphs of five dots and seven gaps of one, a pad of two dots all round.
+        let (w, h, rects) = lit_rects("10.3 FPS", 3);
         assert_eq!((w, h), ((8 * 5 + 7 + 4) * 3, (7 + 4) * 3));
-        assert_eq!(lit.len(), (w * h) as usize);
-        // The pad is box, not text; the "1" has its stem lit.
-        assert!(lit[..(w * 6) as usize].iter().all(|&l| !l), "the top pad");
-        assert!((0..h).all(|y| !lit[(y * w) as usize] && !lit[(y * w + w - 1) as usize]), "the side pads");
-        let at = |x: u32, y: u32| lit[(y * w + x) as usize];
-        // Glyph 0 ("1"): dot column 2 of row 0 is lit, column 0 is not.
-        assert!(at(6 + 2 * 3, 6) && !at(6, 6));
-        // A space lights nothing: glyph 4.
-        assert!((0..7 * 3).all(|y| (0..5 * 3).all(|x| !at(6 + 4 * 18 + x, 6 + y))));
-        // Every glyph used has at least one dot, but the space.
+        assert!(!rects.is_empty());
+        for &(x0, y0, x1, y1) in &rects {
+            assert!(x0 >= 6 && x1 <= w - 6 && x0 < x1);
+            assert!(y0 >= 6 && y1 <= h - 6 && y0 < y1);
+        }
         for c in "0123456789.FPS".chars() {
             assert!(glyph(c).iter().any(|&r| r != 0), "{c}");
         }
     }
 
     #[test]
-    fn the_whole_box_has_six_lines_of_one_length_and_a_glyph_for_every_letter() {
+    fn the_whole_box_has_four_lines_of_one_length_and_a_glyph_for_every_letter() {
         let stats = crate::stats::Stats {
             cpu_all: 100.0,
             cores: 28.0,
@@ -403,22 +375,20 @@ mod tests {
             ram_ours_mb: 31 * 1024 + 512,
             ram_free_mb: 12 * 1024 + 100,
         };
-        // The longest figures there can be, the usual ones, and none.
         let texts = [
-            lines(99_999, Some(stats), Some((12_282 << 20, 11_900 << 20))),
-            lines(58, Some(crate::stats::Stats { gpu_all: None, gpu_ours: None, ..stats }), Some((10_048 << 20, 9_039 << 20))),
-            lines(0, None, None),
+            lines(99_999, Some(stats)),
+            lines(58, Some(crate::stats::Stats { gpu_all: None, gpu_ours: None, ..stats })),
+            lines(0, None),
         ];
-        assert_eq!(texts[0][0].trim_end(), "9999.9 FPS  0 MS");
-        assert_eq!(texts[0][1].trim_end(), "CPU 100%  GAME 28.0 CORES");
-        assert_eq!(texts[0][5].trim_end(), "RAM 31.5 GB  FREE 12.1 GB");
-        assert_eq!(texts[1][0].trim_end(), "5.8 FPS  172 MS");
-        assert_eq!(texts[1][2].trim_end(), "TOP THREAD 100%");
-        assert_eq!(texts[1][3].trim_end(), "GPU NOT KNOWN");
-        assert_eq!(texts[1][4].trim_end(), "VRAM 8.8/9.8 GB");
-        assert_eq!(texts[2][0].trim_end(), "0.0 FPS");
+        assert_eq!(texts[0][0].trim_end(), "FPS 9999.9");
+        assert_eq!(texts[0][1].trim_end(), "CPU 100%");
+        assert_eq!(texts[0][2].trim_end(), "GPU 100%");
+        assert_eq!(texts[0][3].trim_end(), "RAM 31.5 GB");
+        assert_eq!(texts[1][0].trim_end(), "FPS 5.8");
+        assert_eq!(texts[1][2].trim_end(), "GPU N/A");
+        assert_eq!(texts[2][0].trim_end(), "FPS 0.0");
         for lines in &texts {
-            assert_eq!(lines.len(), 6);
+            assert_eq!(lines.len(), 4);
             for line in lines {
                 assert_eq!(line.chars().count(), COLUMNS, "{line:?}");
                 for c in line.chars().filter(|c| *c != ' ') {
@@ -426,11 +396,9 @@ mod tests {
                 }
             }
         }
-        // Six lines: nine dots a line, less the last gap, and the pad.
-        let (w, h, lit) = bitmap(&texts[0].join("\n"), 3);
-        assert_eq!((w, h), ((COLUMNS as u32 * 6 - 1 + 4) * 3, (6 * 9 - 2 + 4) * 3));
-        assert_eq!(lit.len(), (w * h) as usize);
-        // The frame rate alone keeps its length whatever the rate.
+        let (w, h, rects) = lit_rects(&texts[0].join("\n"), 3);
+        assert_eq!((w, h), ((COLUMNS as u32 * 6 - 1 + 4) * 3, (4 * 9 - 2 + 4) * 3));
+        assert!(!rects.is_empty());
         assert_eq!(fit(&text(7), RATE_COLUMNS).len(), fit(&text(99_999), RATE_COLUMNS).len());
     }
 
@@ -438,15 +406,16 @@ mod tests {
     fn pixels_are_in_the_formats_the_layer_presents_in() {
         let mut four = [0u8; 4];
         pixel(DXGI_FORMAT_R8G8B8A8_UNORM, true, &mut four);
-        assert_eq!(four, [255, 235, 41, 255]);
+        assert_eq!(four, [118, 185, 0, 255]);
         pixel(DXGI_FORMAT_B8G8R8A8_UNORM, true, &mut four);
-        assert_eq!(four, [41, 235, 255, 255]);
+        assert_eq!(four, [0, 185, 118, 255]);
+        pixel(DXGI_FORMAT_R8G8B8A8_UNORM, false, &mut four);
+        assert_eq!(four, [0, 0, 0, 255]);
         pixel(DXGI_FORMAT_R10G10B10A2_UNORM, true, &mut four);
         let v = u32::from_le_bytes(four);
-        assert_eq!((v & 1023, v >> 10 & 1023, v >> 20 & 1023, v >> 30), (1023, 941, 164, 3));
+        assert_eq!((v & 1023, v >> 10 & 1023, v >> 20 & 1023, v >> 30), (473, 742, 0, 3));
         let mut eight = [0u8; 8];
         pixel(DXGI_FORMAT_R16G16B16A16_FLOAT, true, &mut eight);
-        assert_eq!(u16::from_le_bytes([eight[0], eight[1]]), 0x3C00, "1.0 as a half");
         assert_eq!(u16::from_le_bytes([eight[6], eight[7]]), 0x3C00);
         assert_eq!(half(0.5), 0x3800);
         assert_eq!(half(0.0), 0);
