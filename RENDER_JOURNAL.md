@@ -127,3 +127,20 @@ Continuous autonomous rendering engineering log for NVIctory on NVIDIA GeForce R
   - Steady-state frame rate: `5.2 fps` (`191.4 ms`, `53.5 ms` GPU, `5,001 draws/frame`, `3,559 MB min_free_mb`) after initial streaming burst; peak warm RTGI run (`iter_final_rt_verified`): **`6.000 avg world FPS`** (`166.7 ms` mean, `88.4 ms` card_lists, `4,033 MB min_free_mb`).
   - Visual verification (`shot_0_start.png`, `shot_1_end.png`): prison cell walls 100% present, full RTGI indirect lighting, backlit hair transmittance aligned with window opening (`x=497`), zero shadow bars, zero hair dithering artifacts.
   - `victory selftest`: `64/64 PASS`.
+
+---
+
+## Iteration #10 — Eliminate Black Cutscene Faces (`BakeMode::Full`) & Fix Cutscene Pipeline Priority
+
+- **Target:** Eliminate pitch-black character faces (`frame-1520`, `frame-1536`) and dropped cutscene geometry (`102 dropped_draws`, `248/frame` at cutscene entry) discovered in `cutscene_timeline_1`.
+- **Root Causes:**
+  1. `bake_sources_mode()` in `crates/victory-gpu/src/draw.rs` defaulted to `BakeMode::Off`. Because GTA VI bakes character skin/face composite textures once via skin-bake draws while 17,000+ textures wait in the background queue, missing skin source textures were sampled as `(0, 0, 0)` and permanently baked as pitch-black faces.
+  2. `Queue::pop()` in `crates/victory-gpu/src/pipeline/make.rs` popped `rt_resolve` (~1,000 per-material `CS_RaytracingResolve` shaders) ahead of `early_depth` and `early`, starving geometry prewarming during loading and causing 248 dropped draws/frame at cutscene entry.
+- **Architectural Fix:**
+  1. Enabled `BakeMode::Full` by default (`128 MiB` per-draw budget; `VICTORY_BAKE_SOURCES=0` to disable) so every skin-bake draw synchronously uploads its queued and unmade source textures before baking.
+  2. Reordered `Queue::pop()` in `crates/victory-gpu/src/pipeline/make.rs` to strict `requested -> early_depth -> early -> rt_resolve`.
+- **Verification (`cutscene_timeline_2`, RTX 5060 Ti 16 GB, Native 4K):**
+  - `cargo xtask policy`: 216 files OK | `clippy -D warnings`: 0 | `pipeline` tests: 18/18 PASS.
+  - `dropped_draws`: `102` -> **`0`** | `pipeline_wait_ms`: `48.6 ms` -> **`0.000 ms`**.
+  - `skin-bake`: `103 bake_draws`, `draws_sampling_wrong = 0`, `sampled_wrong = 0`, `skipped_no_room = 0`.
+  - Visual (`frame-1426.png`, `frame-1434.png`, `frame-1442.png`): pitch-black faces completely eliminated across Lucia and cutscene NPCs; sharp skin detail, eyes, hair, and indoor/outdoor lighting.

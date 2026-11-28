@@ -432,13 +432,16 @@ impl Queue {
             .requested
             .pop_front()
             .or_else(|| {
-                std::iter::from_fn(|| self.rt_resolve.pop_front())
-                    .find(|p| p.queue_state.load(Ordering::Relaxed) == RT_RESOLVE)
-            })
-            .or_else(|| {
-                // An early entry can have been promoted and claimed already.
+                // Prewarmed depth/geometry pipelines run before background
+                // per-material RT resolve shaders so cutscene geometry is
+                // ready on frame 1 instead of dropping draws behind ~1,000
+                // RT resolve compilations.
                 std::iter::from_fn(|| self.early_depth.pop_front().or_else(|| self.early.pop_front()))
                     .find(|p| p.queue_state.load(Ordering::Relaxed) == EARLY)
+            })
+            .or_else(|| {
+                std::iter::from_fn(|| self.rt_resolve.pop_front())
+                    .find(|p| p.queue_state.load(Ordering::Relaxed) == RT_RESOLVE)
             })?;
         p.queue_state.store(MAKING, Ordering::Relaxed);
         Some(p)

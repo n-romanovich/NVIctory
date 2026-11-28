@@ -227,13 +227,18 @@ enum BakeMode {
 fn bake_sources_mode() -> (BakeMode, u64) {
     static MODE: std::sync::OnceLock<(BakeMode, u64)> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| {
+        // Default to `BakeMode::Full` so skin-bake draws always upload their
+        // own queued and unmade source textures before baking; a missing
+        // source permanently bakes pitch-black skin into character faces.
+        // Set `VICTORY_BAKE_SOURCES=0` (or `off`) to disable.
         let mode = match std::env::var("VICTORY_BAKE_SOURCES").ok().as_deref().map(str::trim) {
+            Some("0" | "off" | "Off" | "OFF") => BakeMode::Off,
             Some("count") => BakeMode::Count,
             Some("1") => BakeMode::Upload,
-            Some("full") => BakeMode::Full,
-            _ => BakeMode::Off,
+            Some("full") | None => BakeMode::Full,
+            _ => BakeMode::Full,
         };
-        let mb = std::env::var("VICTORY_BAKE_SOURCES_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(64);
+        let mb = std::env::var("VICTORY_BAKE_SOURCES_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(128);
         if mode != BakeMode::Off {
             tracing::info!(?mode, megabytes_a_draw = mb, "skin-bake draws' own textures (VICTORY_BAKE_SOURCES)");
         }
