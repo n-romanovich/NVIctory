@@ -2997,8 +2997,8 @@ impl State {
             // On the background heap worker, drain brand-new NULL textures
             // briskly while flushing every 48 MiB / 40 ms to READY and
             // yielding immediately on `make_way()`, without bursting so far
-            // ahead of GPU retirement that VRAM spikes past the room ceiling.
-            (per_frame * 4, span * 3)
+            // ahead of GPU retirement that VRAM spikes or WDDM stalls.
+            (per_frame * 3, span * 2)
         } else if catchup && due.len() >= 1024 {
             (per_frame * 3, span * 3)
         } else {

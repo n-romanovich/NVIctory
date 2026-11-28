@@ -47,7 +47,7 @@ const MOST_PAGES: usize = (2usize << 30) / PAGE as usize;
 const FAULT_MB: usize = 768;
 const FAULT_PAGES: usize = (FAULT_MB << 20) / PAGE as usize;
 /// Minimum age in frames before a fault-held arena page can be evicted.
-const FAULT_YOUNG: u64 = 32;
+const FAULT_YOUNG: u64 = 64;
 /// Maximum fault pages materialized per frame (128 MiB so cutscene cuts resolve in 1 frame).
 const FAULTS_PER_FRAME: usize = 2048;
 /// Largest title buffer whose builder UAV writes are copied back to title RAM.
@@ -256,7 +256,7 @@ impl Memory {
             return false;
         };
         if let Some([budget, used, ..]) = host.video_memory()
-            && used.saturating_add(ARENA) > budget / 100 * 92
+            && used.saturating_add(ARENA) > budget / 100 * 95
         {
             let mut reclaimed = 0usize;
             while reclaimed < 64 && self.evict_fault_page() {

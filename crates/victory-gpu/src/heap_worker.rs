@@ -100,8 +100,8 @@ struct Ready {
 unsafe impl Send for Ready {}
 
 /// Maximum upload lists attached to a single GPU submission so a burst of
-/// background texture uploads (~48 MiB each) spreads across the frame's
-/// 9-10 submissions instead of causing multi-hundred-ms `settle(WHY_READ)` stalls.
+/// background texture uploads (~48 MiB each) spreads smoothly across the
+/// frame's 9-10 submissions without stalling WDDM or `settle(WHY_READ)`.
 const MAX_LISTS_PER_SUBMIT: usize = 3;
 
 static READY: Mutex<VecDeque<Ready>> = Mutex::new(VecDeque::new());
@@ -297,6 +297,7 @@ fn worker() {
             if !more_fresh
                 || make_way()
                 || !crate::resource::room()
+                || lock(&READY).len() >= 6
                 || crate::draw::HEAP_TEXTURES.load(Relaxed) == before
             {
                 break;

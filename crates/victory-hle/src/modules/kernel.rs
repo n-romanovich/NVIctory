@@ -350,6 +350,148 @@ fn refuse(file: &str) {
 
 const ERROR_MOD_NOT_FOUND: u32 = 126;
 
+/// Monotonic frame-paced virtual clock for the title's `QueryPerformanceCounter`
+/// and `GetTickCount{64}` imports (`VICTORY_FRAME_CLOCK=0` disables it).
+///
+/// At >= 30 FPS (`<= 33.3 ms/frame`) or before rendering begins (`frame == 0`),
+/// the clock advances 1:1 with real wall-clock time. When a heavy streaming frame
+/// exceeds 33.3 ms (e.g. 700-1,000 ms during initial cutscene world entry), time
+/// beyond 33.3 ms advances at 1/25th speed so the engine's frame-budgeted
+/// streamer receives ~15x more frames before cutscene camera cuts without ever
+/// deadlocking spin-waits or timeouts.
+mod frame_clock {
+    use std::sync::{Mutex, OnceLock};
+
+    const FAST_BUDGET_DIV: i64 = 30; // 33.3 ms (30 FPS) 1:1 budget per frame
+    const SLOW_DIVISOR: i64 = 25;
+
+    struct State {
+        freq: i64,
+        last_real: i64,
+        last_virt: i64,
+        tick64_base: u64,
+        frame: u64,
+        frame_real_spent: i64,
+        slow_rem: i64,
+    }
+
+    impl State {
+        fn new(freq: i64, now_qpc: i64, now_tick64: u64) -> Self {
+            let freq = freq.max(1);
+            let qpc_ms = ((i128::from(now_qpc) * 1000) / i128::from(freq)) as i64;
+            Self {
+                freq,
+                last_real: now_qpc,
+                last_virt: now_qpc,
+                tick64_base: now_tick64.wrapping_sub(qpc_ms as u64),
+                frame: 0,
+                frame_real_spent: 0,
+                slow_rem: 0,
+            }
+        }
+
+        fn advance(&mut self, now_qpc: i64, cur_frame: u64, enabled: bool) -> i64 {
+            let real_dt = (now_qpc - self.last_real).max(0);
+            self.last_real = now_qpc;
+            if !enabled || cur_frame == 0 {
+                self.last_virt = self.last_virt.saturating_add(real_dt);
+                return self.last_virt;
+            }
+            if cur_frame != self.frame {
+                self.frame = cur_frame;
+                self.frame_real_spent = 0;
+            }
+            let fast_budget = (self.freq / FAST_BUDGET_DIV).max(1);
+            let fast_part = (fast_budget - self.frame_real_spent).max(0).min(real_dt);
+            let slow_part = real_dt - fast_part;
+            self.frame_real_spent = self.frame_real_spent.saturating_add(real_dt);
+            let total_slow = self.slow_rem.saturating_add(slow_part);
+            let slow_adv = total_slow / SLOW_DIVISOR;
+            self.slow_rem = total_slow % SLOW_DIVISOR;
+            self.last_virt = self.last_virt.saturating_add(fast_part + slow_adv);
+            self.last_virt
+        }
+
+        fn tick64(&mut self, now_qpc: i64, cur_frame: u64, enabled: bool) -> u64 {
+            let v = self.advance(now_qpc, cur_frame, enabled);
+            let ms = ((i128::from(v) * 1000) / i128::from(self.freq)) as u64;
+            self.tick64_base.wrapping_add(ms)
+        }
+    }
+
+    fn enabled() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_FRAME_CLOCK").is_none_or(|v| v != "0"))
+    }
+
+    fn state() -> &'static Mutex<State> {
+        static STATE: OnceLock<Mutex<State>> = OnceLock::new();
+        STATE.get_or_init(|| {
+            let (freq, now_qpc, now_tick64) = super::host::raw_clock();
+            Mutex::new(State::new(freq, now_qpc, now_tick64))
+        })
+    }
+
+    pub(super) fn qpc() -> i64 {
+        let (_, now_qpc, _) = super::host::raw_clock();
+        let cur_frame = victory_gpu::frame::current();
+        state()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .advance(now_qpc, cur_frame, enabled())
+    }
+
+    pub(super) fn tick64() -> u64 {
+        let (_, now_qpc, _) = super::host::raw_clock();
+        let cur_frame = victory_gpu::frame::current();
+        state()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .tick64(now_qpc, cur_frame, enabled())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn frame_clock_is_realtime_fast_and_monotonic_slow() {
+            let freq = 10_000_000i64; // 10 MHz
+            let mut st = State::new(freq, 100 * freq, 50_000);
+            // Pre-render (frame 0): exact 1:1.
+            assert_eq!(st.advance(101 * freq, 0, true), 101 * freq);
+            // Frame 1 with 20 ms (< 33.3 ms budget): exact 1:1.
+            let dt_20ms = freq * 20 / 1000;
+            assert_eq!(st.advance(101 * freq + dt_20ms, 1, true), 101 * freq + dt_20ms);
+            // Same frame 1 stretches to 1,000 ms total: 33.3 ms fast + remainder/25 slow.
+            let t_end = st.advance(102 * freq, 1, true);
+            let fast = freq / FAST_BUDGET_DIV;
+            let expected_adv = fast + ((freq - fast) / SLOW_DIVISOR);
+            assert_eq!(t_end - 101 * freq, expected_adv);
+            // Next frame 2 resets the fast budget and stays strictly monotonic.
+            let t_next = st.advance(102 * freq + dt_20ms, 2, true);
+            assert_eq!(t_next - t_end, dt_20ms);
+        }
+    }
+}
+
+pub extern "system" fn QueryPerformanceCounter(out: *mut i64) -> i32 {
+    if out.is_null() {
+        return 0;
+    }
+    // SAFETY: title passes a valid output pointer for `LARGE_INTEGER`.
+    unsafe { out.write_unaligned(frame_clock::qpc()) };
+    1
+}
+
+pub extern "system" fn GetTickCount64() -> u64 {
+    frame_clock::tick64()
+}
+
+pub extern "system" fn GetTickCount() -> u32 {
+    frame_clock::tick64() as u32
+}
+
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "kernel",
@@ -360,6 +502,8 @@ pub(crate) fn module() -> HleModule {
             "api-ms-win-core-processthreads-*",
             "api-ms-win-core-debug-*",
             "api-ms-win-core-errorhandling-*",
+            "api-ms-win-core-profile-*",
+            "api-ms-win-core-sysinfo-*",
             "api-ms-win-crt-runtime-*",
         ],
         exports: vec![
@@ -382,6 +526,9 @@ pub(crate) fn module() -> HleModule {
             hle_export!(_invalid_parameter_noinfo_noreturn),
             hle_export!(TerminateProcess),
             hle_export!(SetUnhandledExceptionFilter),
+            hle_export!(QueryPerformanceCounter),
+            hle_export!(GetTickCount64),
+            hle_export!(GetTickCount),
         ],
     }
 }
@@ -402,7 +549,22 @@ mod host {
         DisableThreadLibraryCalls, GetModuleFileNameA, GetModuleFileNameW, GetModuleHandleA,
         GetModuleHandleW, GetProcAddress, LoadLibraryExA, LoadLibraryExW,
     };
+    use windows_sys::Win32::System::Performance::{
+        QueryPerformanceCounter, QueryPerformanceFrequency,
+    };
+    use windows_sys::Win32::System::SystemInformation::GetTickCount64;
     use windows_sys::Win32::System::Threading::TerminateProcess;
+
+    pub(super) fn raw_clock() -> (i64, i64, u64) {
+        let mut freq = 0i64;
+        let mut count = 0i64;
+        // SAFETY: valid stack pointers for Win32 performance counter queries.
+        unsafe {
+            QueryPerformanceFrequency(&mut freq);
+            QueryPerformanceCounter(&mut count);
+            (freq.max(1), count, GetTickCount64())
+        }
+    }
 
     unsafe extern "C" {
         #[link_name = "exit"]
@@ -531,6 +693,10 @@ mod host {
 mod host {
     use std::ffi::c_void;
 
+    pub(super) fn raw_clock() -> (i64, i64, u64) {
+        (10_000_000, 0, 0)
+    }
+
     pub(super) fn get_module_handle_w(_: *const u16) -> *mut c_void {
         std::ptr::null_mut()
     }
@@ -630,10 +796,10 @@ mod tests {
             ours
         );
         // A plain name stays the host's.
-        let host = host::get_proc_address(kernel32, c"GetTickCount".as_ptr().cast());
+        let host = host::get_proc_address(kernel32, c"GetCurrentProcessId".as_ptr().cast());
         assert!(!host.is_null());
         assert_eq!(
-            GetProcAddress(kernel32, c"GetTickCount".as_ptr().cast()),
+            GetProcAddress(kernel32, c"GetCurrentProcessId".as_ptr().cast()),
             host
         );
         // Host DLLs outside the host policy do not exist for the title.

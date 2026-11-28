@@ -159,7 +159,7 @@ static COUNT: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 /// where a fault and its handler cost tens (run 230: 1,000 to 1,300 faults
 /// a frame, nearly all of them such askings, took back most of what the
 /// copies in place had won).
-const LEAST: usize = 256;
+const LEAST: usize = 32;
 
 /// The 64 KiB blocks of title memory a copy in place faulted in lately:
 /// their copies go straight to the kernel's, which reads round the hole.

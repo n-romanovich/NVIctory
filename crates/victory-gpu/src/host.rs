@@ -9080,7 +9080,44 @@ impl HostList {
             }
         }
         let mut fills = FillBatch::new();
-        for step in &self.deferred().copies {
+        let copies = &self.deferred().copies;
+        // Fast path for texture-only upload lists (e.g. `heap_worker` batches):
+        // when a list has no `Step::Copy` or `Step::Run` (nothing writes title
+        // memory), batch all `Step::Texture` refreshes in parallel first before
+        // executing their `Step::Host` (`UpdateTileMappings`) callbacks so each
+        // `Step::Host` does not serialize `batch.check_textures()` one by one.
+        let texture_host_only = parallel_refresh()
+            && copies.iter().any(|s| matches!(s, Step::Texture(_)))
+            && copies.iter().all(|s| matches!(s, Step::Texture(_) | Step::Host(_)));
+        if texture_host_only {
+            for step in copies {
+                if let Step::Texture(staging) = step
+                    && batch.texture_due(staging)
+                {
+                    if near_writes() {
+                        batch
+                            .texture_spans
+                            .insert(std::sync::Arc::as_ptr(staging) as *const () as usize, staging.memory());
+                    }
+                    batch.due_textures.push(staging.clone());
+                }
+            }
+            batch.check_textures();
+            for step in copies {
+                if let Step::Host(work) = step {
+                    #[cfg(feature = "diagnostics")]
+                    let started = std::time::Instant::now();
+                    work();
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        add(C::Runs, 1);
+                        add(C::RunUs, started.elapsed().as_micros() as u64);
+                    }
+                }
+            }
+            return;
+        }
+        for step in copies {
             let started = std::time::Instant::now();
             let copied = match step {
                 &Step::Copy(dst, src, len) => {
