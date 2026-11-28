@@ -84,3 +84,19 @@ Continuous autonomous rendering engineering log for NVIctory on NVIDIA GeForce R
     - `4,962.9 draws/frame`, `0 dropped_draws`, `0 refused_tables`, `0.0 pipelines_made`, `4,033 MB min_free_mb`
     - Arena steady state: 29 VRAM arenas (1,769 MB), **0 faults/frame**, 0 evicts, 60 small readbacks.
     - Visual: Full RTGI indirect bounce lighting, crisp ray-traced wire-mesh shadows, zero shadow bars, zero missing geometry.
+
+---
+
+## Iteration #6 & #7 — Live D3D12 Debug Layer Audit & Descriptor/View Fixes
+
+- **Live D3D12 Debug Layer Baseline (`iter6_d3d12_debug`, 45 world frames, `VICTORY_D3D12_DEBUG=1`):**
+  - **0 barrier / resource-state / corruption errors** across the entire boot + cutscene + 4K RTGI world run.
+  - Only 3 distinct D3D12 messages recorded: `id=645` (1x boot heap probe before NVIDIA 1M clamp), `id=1296` (`Dispatch(82606, 1, 1)` > 65,535 max threadgroups), and `id=820` (`ClearRenderTargetView` clear-value mismatch perf warning).
+- **Descriptor/View Bugs Fixed in Iteration #7:**
+  1. **Misaligned raw buffer SRV/UAV (`format=39, first=2, raw=true`):** `own_bytes_if()` in `crates/victory-gpu/src/descriptor/host.rs` checked 4-byte alignment instead of D3D12's 16-byte raw-view alignment (`(offset + first * 4) % 16 == 0`), causing valid console raw views to be refused and left null. Now allocates an exact 64 KiB-aligned shadow copy starting at `FirstElement = 0`.
+  2. **Unaligned CBVs (`constant buffer not 256-byte aligned`):** Both `make()` and `buffer_copy()` in `crates/victory-gpu/src/descriptor/host.rs` now fall back to `crate::shadow::exact(address, aligned_size)` when `gpu % 256 != 0` instead of returning `None` (zeros).
+  3. **Placed UAV texture mirroring (`placed unordered texture view not mirrored`):** Added `resource::texture_at_uav()` in `crates/victory-gpu/src/resource.rs` (setting `D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS`) and updated `placed_texture()` to mirror both SRV (`Placed(false, ...)`) and UAV (`Placed(true, ...)`) placed textures.
+- **Verification:**
+  - `cargo xtask policy`: 216 files OK
+  - `cargo clippy --workspace --all-targets -- -D warnings`: 0 warnings
+  - `VICTORY_D3D12_DEBUG=1 cargo test -p victory-gpu --features diagnostics --lib --locked descriptor`: 52/52 PASS (0 Debug Layer errors)

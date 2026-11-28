@@ -3088,14 +3088,29 @@ pub(crate) fn buffer_copy(view: &View) -> Option<(std::sync::Arc<crate::shadow::
     if len == 0 {
         return None;
     }
+    // Unaligned constant buffer view: Xbox Series X allows 16-byte-aligned CBVs
+    // inside buffers, whereas PC D3D12 requires 256-byte BufferLocation
+    // alignment. Fall back to an exact-start shadow copy (64 KiB aligned).
+    if let &View::Constant(addr, size) = view {
+        let len = u64::from(constant_view_size(size));
+        if let Some(shadow) = crate::shadow::find(addr, len) {
+            if shadow.gpu(addr) % 256 != 0
+                && let Some(own) = crate::shadow::exact(addr, len)
+            {
+                return Some((own, addr, len));
+            }
+            return Some((shadow, addr, len));
+        }
+        return None;
+    }
     // A view off its buffer's elements is made on a copy of its own bytes
     // (`own_bytes`): the same question `buffer_srv` and `buffer_uav` ask,
     // of the copy they find, so that the copy brought up to date is the
     // one the slot shows.
     if let Some((base, width)) = buffer_extent(view)
-        && let Some((first, count, element, stride, unknown)) = buffer_fields(view)
+        && let Some((first, count, element, stride, unknown, raw)) = buffer_fields(view)
         && let Some(whole) = crate::shadow::find(base, width)
-        && let Some((start, bytes)) = own_bytes(whole.offset(base), base, first, count, element, stride, unknown)
+        && let Some((start, bytes)) = own_bytes(whole.offset(base), base, first, count, element, stride, unknown, raw)
         && let Some(own) = crate::shadow::exact(start, bytes)
     {
         return Some((own, start, bytes));
@@ -3277,7 +3292,8 @@ fn own_copy_on() -> bool {
 /// a view has no host view there; it is made on a copy of its own bytes
 /// (`crate::shadow::exact`), where it starts at element 0. `None`: the
 /// view is made on its buffer's copy, as every other.
-fn own_bytes(offset: u64, base: u64, first: u64, count: u32, element: u64, stride: u32, unknown: bool) -> Option<(u64, u64)> {
+#[allow(clippy::too_many_arguments)]
+fn own_bytes(offset: u64, base: u64, first: u64, count: u32, element: u64, stride: u32, unknown: bool, raw: bool) -> Option<(u64, u64)> {
     own_bytes_if(
         own_copy_on(),
         offset,
@@ -3287,6 +3303,7 @@ fn own_bytes(offset: u64, base: u64, first: u64, count: u32, element: u64, strid
         element,
         stride,
         unknown,
+        raw,
         victory_shader::emit::host_raw_structured(),
     )
 }
@@ -3301,10 +3318,23 @@ fn own_bytes_if(
     element: u64,
     stride: u32,
     unknown: bool,
+    raw: bool,
     force_raw: bool,
 ) -> Option<(u64, u64)> {
     if !on || element == 0 || count == 0 {
         return None;
+    }
+    if raw {
+        // D3D12 requires raw buffer views (`R32_TYPELESS` + `FLAG_RAW`) to
+        // begin on a 16-byte boundary (`FirstElement % 4 == 0`). When the
+        // console starts one on a 4- or 8-byte offset, give it an exact copy
+        // starting at element 0.
+        let byte_pos = offset.checked_add(first.checked_mul(4)?)?;
+        if byte_pos.is_multiple_of(16) {
+            return None;
+        }
+        let start = base.checked_add(first.checked_mul(4)?)?;
+        return Some((start, u64::from(count) * 4));
     }
     if unknown && stride > 0 && stride.is_multiple_of(4) {
         if raw_window(offset, first, count, stride).is_some() {
@@ -3324,9 +3354,9 @@ fn own_bytes_if(
 }
 
 /// Of a buffer view: its first element, its elements, the bytes of one (a
-/// raw view's: 4), its structure's stride, and whether it has no format.
-/// As [`buffer_srv`] and [`buffer_uav`] read them from the same words.
-fn buffer_fields(view: &View) -> Option<(u64, u32, u64, u32, bool)> {
+/// raw view's: 4), its structure's stride, whether it has no format, and
+/// whether it is a raw view.
+fn buffer_fields(view: &View) -> Option<(u64, u32, u64, u32, bool, bool)> {
     const BUFFER: u32 = 1;
     let (words, unordered): (&[u32; 10], bool) = match view {
         View::Shader(_, Some(d)) if d[1] == BUFFER => (d, false),
@@ -3338,19 +3368,21 @@ fn buffer_fields(view: &View) -> Option<(u64, u32, u64, u32, bool)> {
         let d = uav_desc(words);
         // SAFETY: a buffer view's union member.
         let b = unsafe { d.Anonymous.Buffer };
+        let raw = b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0;
         let element = if b.StructureByteStride > 0 {
             u64::from(b.StructureByteStride)
-        } else if b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0 {
+        } else if raw {
             4
         } else {
             crate::resource::element(d.Format.0 as u32).map_or(0, |(bytes, _)| bytes)
         };
-        Some((b.FirstElement, b.NumElements, element, b.StructureByteStride, d.Format == DXGI_FORMAT_UNKNOWN))
+        Some((b.FirstElement, b.NumElements, element, b.StructureByteStride, d.Format == DXGI_FORMAT_UNKNOWN, raw))
     } else {
         let d = srv_desc(words);
         // SAFETY: a buffer view's union member.
         let b = unsafe { d.Anonymous.Buffer };
-        Some((b.FirstElement, b.NumElements, element_size(&d), b.StructureByteStride, d.Format == DXGI_FORMAT_UNKNOWN))
+        let raw = b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0;
+        Some((b.FirstElement, b.NumElements, element_size(&d), b.StructureByteStride, d.Format == DXGI_FORMAT_UNKNOWN, raw))
     }
 }
 
@@ -3426,7 +3458,8 @@ fn buffer_srv(
         // SAFETY: a buffer view's union member.
         let b = unsafe { desc.Anonymous.Buffer };
         let unknown = desc.Format == DXGI_FORMAT_UNKNOWN;
-        match own_bytes(offset, address, b.FirstElement, b.NumElements, element_size(&desc), b.StructureByteStride, unknown)
+        let raw = b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0;
+        match own_bytes(offset, address, b.FirstElement, b.NumElements, element_size(&desc), b.StructureByteStride, unknown, raw)
             .and_then(|(start, bytes)| crate::shadow::exact(start, bytes))
         {
             Some(own) => {
@@ -3521,7 +3554,8 @@ fn buffer_uav(
             crate::resource::element(desc.Format.0 as u32).map_or(0, |(bytes, _)| bytes)
         };
         let unknown = desc.Format == DXGI_FORMAT_UNKNOWN;
-        match own_bytes(shadow.offset(address), address, b.FirstElement, b.NumElements, element, b.StructureByteStride, unknown)
+        let raw = b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0;
+        match own_bytes(shadow.offset(address), address, b.FirstElement, b.NumElements, element, b.StructureByteStride, unknown, raw)
             .and_then(|(start, bytes)| crate::shadow::exact(start, bytes))
         {
             Some(own) => {
@@ -3757,8 +3791,15 @@ fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
     let device = &host.device;
     match view {
         &View::Constant(address, size) => {
-            let shadow = crate::shadow::find(address, u64::from(size))?;
-            let gpu = shadow.gpu(address);
+            let aligned_size = constant_view_size(size);
+            let mut shadow = crate::shadow::find(address, u64::from(aligned_size))?;
+            let mut gpu = shadow.gpu(address);
+            if gpu % 256 != 0
+                && let Some(own) = crate::shadow::exact(address, u64::from(aligned_size))
+            {
+                gpu = own.gpu(address);
+                shadow = own;
+            }
             if gpu % 256 != 0 {
                 once!(
                     address = format_args!("{address:#x}"),
@@ -3768,7 +3809,7 @@ fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
             }
             let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
                 BufferLocation: gpu,
-                SizeInBytes: constant_view_size(size),
+                SizeInBytes: aligned_size,
             };
             // SAFETY: a slot of our heap; the range lies in the host copy.
             unsafe { device.CreateConstantBufferView(Some(&desc), at) };
@@ -3982,19 +4023,24 @@ fn same_placed_texture(a: &View, b: &View) -> bool {
     }
 }
 
-/// A shader view of a texture the title placed in memory itself, as a view
-/// of the resource made for that memory (on first use).
+/// A shader or unordered-access view of a texture the title placed in memory
+/// itself, as a view of the host resource made for that memory (on first use).
 pub(crate) fn placed_texture(view: &View) -> Option<View> {
     const BUFFER: u32 = 1;
-    let View::Placed(false, resource, desc) = view else {
+    let View::Placed(unordered, resource, desc) = view else {
         return None;
     };
     if resource[0] == BUFFER {
         return None;
     }
     let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
-    let texture = crate::resource::texture_at(address, resource)?;
-    Some(View::Shader(texture as usize, desc[..10].try_into().ok()))
+    if *unordered {
+        let texture = crate::resource::texture_at_uav(address, resource)?;
+        Some(View::Unordered(texture as usize, 0, desc[..10].try_into().ok()))
+    } else {
+        let texture = crate::resource::texture_at(address, resource)?;
+        Some(View::Shader(texture as usize, desc[..10].try_into().ok()))
+    }
 }
 
 /// A null view of the kind `view` is, for a slot whose view the host
@@ -5225,23 +5271,27 @@ mod own_copy_tests {
         let base = 0xd_9000_0000u64;
         // On an element: the buffer's copy (the two cases of every run's
         // log are the ones below).
-        assert_eq!(own_bytes_if(true, 24, base, 3, 10, 12, 0, false, false), None);
-        assert_eq!(own_bytes_if(true, 0, base, 0, 10, 12, 0, false, false), None);
+        assert_eq!(own_bytes_if(true, 24, base, 3, 10, 12, 0, false, false, false), None);
+        assert_eq!(own_bytes_if(true, 0, base, 0, 10, 12, 0, false, false, false), None);
         // A typed view of 12-byte elements, 5,222,240 bytes into its copy
         // (8 past an element): its own bytes, from its first element.
-        assert_eq!(own_bytes_if(true, 5_222_240, base, 3, 10, 12, 0, false, false), Some((base + 36, 120)));
+        assert_eq!(own_bytes_if(true, 5_222_240, base, 3, 10, 12, 0, false, false, false), Some((base + 36, 120)));
         // A structured view of 32-byte elements 8 bytes in: not on 16, so
         // no raw view of the copy either.
-        assert_eq!(own_bytes_if(true, 8, base, 2, 4, 32, 32, true, false), Some((base + 64, 128)));
+        assert_eq!(own_bytes_if(true, 8, base, 2, 4, 32, 32, true, false, false), Some((base + 64, 128)));
         // The same 16 bytes in: off its elements, but a raw view of the
         // copy's bytes does (as before).
-        assert_eq!(own_bytes_if(true, 16, base, 2, 4, 32, 32, true, false), None);
+        assert_eq!(own_bytes_if(true, 16, base, 2, 4, 32, 32, true, false, false), None);
         // Structured view on 12-byte boundary (1 * 12 = 12, not 16-aligned):
         // when force_raw is enabled for host_raw_structured, gets its own aligned copy.
-        assert_eq!(own_bytes_if(true, 0, base, 1, 4, 12, 12, true, true), Some((base + 12, 48)));
+        assert_eq!(own_bytes_if(true, 0, base, 1, 4, 12, 12, true, false, true), Some((base + 12, 48)));
+        // Raw buffer view (`R32_TYPELESS` + `FLAG_RAW`): requires 16-byte alignment
+        // (`(offset + first * 4) % 16 == 0`); misaligned `first = 2` gets its own bytes.
+        assert_eq!(own_bytes_if(true, 0, base, 2, 184, 4, 0, false, true, false), Some((base + 8, 736)));
+        assert_eq!(own_bytes_if(true, 0, base, 4, 184, 4, 0, false, true, false), None);
         // No elements, no size, or the switch off: as before.
-        assert_eq!(own_bytes_if(true, 8, base, 2, 0, 32, 32, true, false), None);
-        assert_eq!(own_bytes_if(true, 8, base, 2, 4, 0, 0, false, false), None);
-        assert_eq!(own_bytes_if(false, 8, base, 2, 4, 32, 32, true, true), None);
+        assert_eq!(own_bytes_if(true, 8, base, 2, 0, 32, 32, true, false, false), None);
+        assert_eq!(own_bytes_if(true, 8, base, 2, 4, 0, 0, false, false, false), None);
+        assert_eq!(own_bytes_if(false, 8, base, 2, 4, 32, 32, true, false, true), None);
     }
 }

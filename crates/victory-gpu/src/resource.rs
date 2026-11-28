@@ -2755,6 +2755,18 @@ pub(crate) fn texture_at_made(address: u64, desc: &[u32; 14]) -> Option<This> {
     Some(*found as This)
 }
 
+/// The resource for a texture placed at `address` with `desc`, ensuring
+/// `D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS` is set so compute shaders can
+/// write it through placed unordered-access views.
+#[cfg(windows)]
+pub(crate) fn texture_at_uav(address: u64, desc: &[u32; 14]) -> Option<This> {
+    let mut with_uav = *desc;
+    // Word 12 of `ResourceDesc` is `flags`; bit 2 (`0x4`) is ALLOW_UNORDERED_ACCESS.
+    with_uav[12] |=
+        windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 as u32;
+    texture_at(address, &with_uav)
+}
+
 /// The resource for a texture placed at `address` with the resource
 /// description `desc` (as words), made on first use.
 #[cfg(windows)]
