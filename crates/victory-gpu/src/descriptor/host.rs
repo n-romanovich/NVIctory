@@ -980,7 +980,6 @@ pub(crate) fn device_removed() -> Option<String> {
 /// view of a texture object, since the start (diagnostic counts).
 /// Slots asked again by [`HostHeap::texture_slots_blank`] since the start:
 /// shown with no level judged held (Z), null in no queue (N).
-#[cfg(feature = "diagnostics")]
 pub(crate) static REASKED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 pub(crate) static PLACED_TEXTURE_SLOTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub(crate) static OBJECT_TEXTURE_SLOTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1737,26 +1736,21 @@ impl HostHeap {
         slots.len()
     }
 
-    /// `VICTORY_REASK_BLANK=1` (off by default): see
+    /// `VICTORY_REASK_BLANK=0` to disable (on by default): see
     /// [`HostHeap::texture_slots_blank`].
-    #[cfg(feature = "diagnostics")]
     fn reask_blank() -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var_os("VICTORY_REASK_BLANK").is_some_and(|v| v == "1"))
+        *ON.get_or_init(|| std::env::var_os("VICTORY_REASK_BLANK").is_none_or(|v| v != "0"))
     }
 
     /// Slots of placed textures that read zeros for good and that nothing
     /// asks for again, whose memory's first page is mapped now: up to
     /// [`Self::REASK_A_PASS`] made due from the next frame, about once a
-    /// second (`VICTORY_REASK_BLANK=1`). Two classes of the census
-    /// ([`HostHeap::placed_slot_census`]): (Z) shown, made level by level,
-    /// showing no level and judged holding none at its last upload; (N)
-    /// null and in no texture queue. Run 319 at the boat: about 384 and 795
-    /// of 13,000 slots, never asked again by anything else (gfx41). A slot
-    /// asked three times that is still blank is left alone for 30 s.
-    /// Returns how many. (Diagnostics builds only for now: an experiment,
-    /// built on the census's helpers.)
-    #[cfg(feature = "diagnostics")]
+    /// second (`VICTORY_REASK_BLANK`, on by default; `=0` to disable). Two
+    /// classes of the census ([`HostHeap::placed_slot_census`]): (Z) shown,
+    /// made level by level, showing no level and judged holding none at its
+    /// last upload; (N) null and in no texture queue. A slot asked three
+    /// times that is still blank is left alone for 30 s. Returns how many.
     pub(crate) fn texture_slots_blank(&self, frame: u64) -> usize {
         use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
         static LAST: AtomicU64 = AtomicU64::new(0);
@@ -1850,7 +1844,6 @@ impl HostHeap {
     }
 
     /// Blank slots a pass asks again ([`HostHeap::texture_slots_blank`]).
-    #[cfg(feature = "diagnostics")]
     const REASK_A_PASS: usize = 128;
 
     /// Textures a pass asks again for their levels

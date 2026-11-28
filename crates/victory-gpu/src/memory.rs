@@ -41,8 +41,8 @@ const FIRST_RAW_PAGE_SLOTS: u32 = 1024;
 const PAGE: u64 = 1 << 16;
 /// Size of one device-local VRAM arena (64 MiB = 1,024 pages).
 const ARENA: u64 = 64 << 20;
-/// Maximum arena pages held in total (3 GiB).
-const MOST_PAGES: usize = (3usize << 30) / PAGE as usize;
+/// Maximum arena pages held in total (2 GiB cap so RT arenas do not starve textures).
+const MOST_PAGES: usize = (2usize << 30) / PAGE as usize;
 /// Maximum arena pages held purely from shader faults (512 MiB).
 const FAULT_MB: usize = 512;
 const FAULT_PAGES: usize = (FAULT_MB << 20) / PAGE as usize;
@@ -57,8 +57,8 @@ const PACKED_MAX: u64 = 64 << 20;
 /// Bytes around a builder read view / written view outside buffers made ready.
 const VIEW_SPAN: u64 = 256 << 10;
 const BUILT_SPAN: u64 = 4 << 20;
-/// Minimum free arena pages kept ready for builder dispatches.
-const SPARE_PAGES: usize = 512;
+/// Minimum free arena pages kept ready for builder dispatches (16 MiB).
+const SPARE_PAGES: usize = 256;
 
 /// A numbered backing copy exposed in the raw-memory descriptor run.
 enum CopySlot {
@@ -240,7 +240,7 @@ impl Memory {
     }
 
     /// Allocates another 64 MiB device-local VRAM arena and adds its 1,024 pages
-    /// to `self.free`.
+    /// to `self.free`. Reclaims aged fault pages first when GPU VRAM is above 92%.
     fn alloc_arena(&mut self) -> bool {
         if self.pages.len() + self.free.len() >= MOST_PAGES {
             return false;
@@ -248,6 +248,20 @@ impl Memory {
         let Some(host) = host() else {
             return false;
         };
+        if let Some([budget, used, ..]) = host.video_memory()
+            && used.saturating_add(ARENA) > budget / 100 * 92
+        {
+            let mut reclaimed = 0usize;
+            while reclaimed < 64 && self.evict_fault_page() {
+                reclaimed += 1;
+            }
+            if reclaimed > 0 {
+                return true;
+            }
+            if used.saturating_add(ARENA) > budget / 100 * 96 {
+                return false;
+            }
+        }
         if u32::try_from(self.copies.len())
             .ok()
             .and_then(|c| c.checked_add(1))

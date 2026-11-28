@@ -671,8 +671,8 @@ impl Tiled {
     }
 
     /// The levels held at the last upload, a bit a level (0 before the
-    /// first): for the slot census (`HostHeap::placed_slot_census`).
-    #[cfg(feature = "diagnostics")]
+    /// first): for the slot census (`HostHeap::placed_slot_census`) and
+    /// blank-slot re-asking (`HostHeap::texture_slots_blank`).
     pub(crate) fn held_now(&self) -> u32 {
         self.held.load(Ordering::Relaxed)
     }

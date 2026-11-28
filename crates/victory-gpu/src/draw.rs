@@ -2912,8 +2912,7 @@ impl State {
                 host.texture_slots_waiting(frame);
             }
             // Slots that read zeros for good and nothing asks for again
-            // (`VICTORY_REASK_BLANK=1`; off by default; diagnostics builds).
-            #[cfg(feature = "diagnostics")]
+            // (`VICTORY_REASK_BLANK`, on by default; `=0` to disable).
             host.texture_slots_blank(frame);
         }
         let due = match &sources {

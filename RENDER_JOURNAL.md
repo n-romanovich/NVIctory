@@ -144,3 +144,18 @@ Continuous autonomous rendering engineering log for NVIctory on NVIDIA GeForce R
   - `dropped_draws`: `102` -> **`0`** | `pipeline_wait_ms`: `48.6 ms` -> **`0.000 ms`**.
   - `skin-bake`: `103 bake_draws`, `draws_sampling_wrong = 0`, `sampled_wrong = 0`, `skipped_no_room = 0`.
   - Visual (`frame-1426.png`, `frame-1434.png`, `frame-1442.png`): pitch-black faces completely eliminated across Lucia and cutscene NPCs; sharp skin detail, eyes, hair, and indoor/outdoor lighting.
+
+### Iteration #11 — Default Blank Texture Re-Asking & VRAM-Aware RT Arena Budgeting
+- **Root Cause:**
+  1. `HostHeap::texture_slots_blank()` (`VICTORY_REASK_BLANK`) was gated on `#[cfg(feature = "diagnostics")]` and off by default, leaving placed texture slots in class `(N)` (`null` and in no upload queue even after their first page was mapped: `79` slots in `cutscene_timeline_2`) and class `(Z)` (tiled textures with `0` held levels: `43` slots in `cutscene_walls_trace_1`) permanently black/missing on streaming props, posters, and background NPCs.
+  2. `resource::room_percent()` defaulted to `90%` while `memory.rs` allocated 64 MiB RT BVH VRAM arenas up to `3 GiB` without consulting `host.video_memory()`, starving placed textures during cutscene streaming (`5,674` placed texture slots held `null` for room in `cutscene_walls_trace_1`).
+- **Architectural Fix:**
+  - `crates/victory-gpu/src/descriptor/host.rs`, `draw.rs`, `resource.rs`, `tiles.rs`: Promoted `texture_slots_blank()`, `texture_at_made()`, and `Tiled::held_now()` out of `#[cfg(feature = "diagnostics")]` so blank-slot re-asking runs in all builds by default (`VICTORY_REASK_BLANK=0` to disable).
+  - `crates/victory-gpu/src/resource.rs`: Raised default `VICTORY_TEXTURE_ROOM_PERCENT` from `90` to `94` (~580 MiB reclaimed for cutscene textures on 16 GiB GPUs while preserving ~870 MiB headroom).
+  - `crates/victory-gpu/src/memory.rs`: Lowered `MOST_PAGES` (`3 GiB -> 2 GiB`) and `SPARE_PAGES` (`512 -> 256`), and made `alloc_arena()` reclaim aged fault pages first when GPU VRAM exceeds `92%` of budget (and refuse new arenas above `96%`).
+- **Validation (`cutscene_timeline_3`, 90s full opening cutscene capture with `VICTORY_WALLS_TRACE=1`):**
+  - `null` textures held for room: `5,674` -> **`0`**.
+  - `null in no queue` with first page mapped: `48` -> **`0`** (`VICTORY_REASK_BLANK` rescued **1,732** blank textures: `1,641` class Z + `91` class N).
+  - `dropped_draws = 0`, `refused_tables = 0`, `skin-bake draws_sampling_wrong = 0`.
+  - Performance: `p50_ms` improved `468.4 ms -> 375.9 ms` (`-20%`), `card_lists_ms` improved `280.5 ms -> 221.0 ms` (`-21%`), `world_frames` `128 -> 138`.
+  - Visual (`frame-1432.png`, `frame-1488.png`, `frame-1544.png`): prison cell cinder-block walls, wall posters, wire-mesh window, lighting, and character faces render cleanly with zero black faces and zero missing cell walls (`walls trace: rectangles=2 scissors=["547 0 1753 1334 x1373", ...]`).
