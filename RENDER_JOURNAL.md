@@ -100,3 +100,17 @@ Continuous autonomous rendering engineering log for NVIctory on NVIDIA GeForce R
   - `cargo xtask policy`: 216 files OK
   - `cargo clippy --workspace --all-targets -- -D warnings`: 0 warnings
   - `VICTORY_D3D12_DEBUG=1 cargo test -p victory-gpu --features diagnostics --lib --locked descriptor`: 52/52 PASS (0 Debug Layer errors)
+
+---
+
+## Iteration #8 — Spread Dispatches > 65,535 Groups for Spilled Compute Shaders (`id=1296`)
+
+- **Target:** Eliminate D3D12 Debug Layer warning `id=1296` (`Dispatch(82606, 1, 1) exceeds max threadgroup count of 65535`) where groups `65,536..82,605` were dropped on spilled compute stages (BVH builder stages).
+- **Root Cause:** `crates/victory-shader/src/emit/lower.rs` skipped `cs_spread_prologue()` (`USER_DISPATCH_SPREAD`) whenever `self.user_first() != 0` (spilled compute shaders). Since `bounded_root_srvs()` uses 1-dword descriptor tables, all 53 BVH builder stages fit comfortably within D3D12's 64-dword root signature limit even with the 2 extra spread constants.
+- **Architectural Fix:** Removed the `self.user_first() == 0` guard on `cs_spread_prologue()` in `crates/victory-shader/src/emit/lower.rs` (also shrinking `lower.rs` by 28 bytes).
+- **Live D3D12 Debug Layer Verification (`iter8_d3d12_verify`, `VICTORY_D3D12_DEBUG=1`):**
+  - All 53/53 BVH builder pipelines compiled and ran (`pipelines=53`).
+  - `id=1296` (`Dispatch > 65,535`): **0 occurrences** (eliminated).
+  - `constant buffer not 256-byte aligned`: **0 occurrences** (eliminated by Iteration #7).
+  - `buffer view the host would refuse left null`: **0 occurrences** (eliminated by Iteration #7).
+  - `cargo xtask policy`: 216 files OK | `clippy -D warnings`: 0 | `wave64_tests`: 14/14 PASS.

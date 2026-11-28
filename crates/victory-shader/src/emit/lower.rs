@@ -2374,11 +2374,9 @@ impl<'a> Lower<'a> {
         self.find_sections();
         self.inputs()?;
         // A compute program that reads its group id x may run spread across
-        // z (`USER_DISPATCH_SPREAD`). Not a spilled one (the builder's
-        // stages, near the root signature's 64 dwords), nor one whose first
-        // block is a loop header (its counter sits in the entry block).
+        // z (`USER_DISPATCH_SPREAD`), including spilled compute stages
+        // (such as BVH builder stages dispatching >65,535 groups).
         if self.x.native.stage == HwStage::Cs
-            && self.user_first() == 0
             && !self.counters.contains_key(&order[0])
             && self.x.io.inputs.iter().any(|&(_, i)| i == Input::GroupId(0))
         {
