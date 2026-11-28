@@ -2781,7 +2781,8 @@ pub(crate) fn window_use() -> [u64; 8] {
 /// The next read of that memory makes a new copy and copies the window
 /// again. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
-    const IDLE_FRAMES: u64 = 4;
+    let vram_ms = crate::host::vram_idle_ms(crate::host::host().and_then(|h| h.video_memory()));
+    let idle_frames = if vram_ms <= 1_000 { 2 } else { 4 };
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
@@ -2789,10 +2790,10 @@ pub(crate) fn let_go_idle() {
         if map.is_empty() {
             return;
         }
-        let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+        let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram()).min(vram_ms);
         let idle = |s: &Arc<Shadow>| {
             Arc::strong_count(s) == 1
-                && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
+                && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, idle_frames)
                 && crate::host::references(&s.buffer) == 1
         };
         let keys: Vec<(u64, u64)> = map.iter().filter(|(_, s)| idle(s)).map(|(key, _)| *key).collect();
@@ -2824,9 +2825,9 @@ pub(crate) fn let_go_idle() {
         // submission is running after all.
         crate::host::retire(shadow);
     }
-    // Also sweep idle exact-view copies and trim EXACT_POOL under RAM pressure.
+    // Also sweep idle exact-view copies and trim EXACT_POOL under RAM/VRAM pressure.
     let avail = crate::host::available_physical_ram();
-    let idle_ms = crate::host::ram_idle_ms(avail);
+    let idle_ms = crate::host::ram_idle_ms(avail).min(vram_ms);
     let exact_gone: Vec<Arc<Shadow>> = {
         let mut map = EXACT_MAP.write().unwrap_or_else(|e| e.into_inner());
         let stale: Vec<(u64, u64)> = map
@@ -2834,7 +2835,7 @@ pub(crate) fn let_go_idle() {
             .filter(|&(_, (s, _))| {
                 Arc::strong_count(s) == 1
                     && crate::host::references(&s.buffer) == 1
-                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
+                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, idle_frames)
             })
             .map(|(&k, _)| k)
             .collect();

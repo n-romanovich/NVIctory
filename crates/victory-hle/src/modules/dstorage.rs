@@ -21,7 +21,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
-use std::os::windows::io::FromRawHandle;
+use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
@@ -118,6 +118,11 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     const GENERIC_READ: u32 = 0x8000_0000;
     const FILE_SHARE_READ: u32 = 1;
     const OPEN_EXISTING: u32 = 3;
+    // Open with FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS so all 12
+    // dstorage worker threads execute concurrent NVMe/page-cache reads on the
+    // same .rpf archive without serializing on Windows' synchronous file lock.
+    const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+    const FILE_FLAG_RANDOM_ACCESS: u32 = 0x1000_0000;
     if path.is_null() {
         return E_INVALIDARG;
     }
@@ -128,7 +133,7 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
         FILE_SHARE_READ,
         std::ptr::null(),
         OPEN_EXISTING,
-        0,
+        FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS,
         std::ptr::null_mut(),
     );
     // SAFETY: the title passes a NUL-terminated path.
@@ -145,7 +150,10 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     tracing::info!(path = name, iid = iid_text(iid), "dstorage: file opened");
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
-    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { file });
+    let file = Instance::create(
+        Object::new("dstorage file", &FILE_VTABLE),
+        File { file, overlapped: true },
+    );
     WALLS_FILES.lock().unwrap_or_else(|e| e.into_inner()).push((file as usize, kept));
     put(out, file)
 }
@@ -218,11 +226,15 @@ extern "system" fn create_queue(
     )
 }
 
-/// The title asks for 32 MiB and stops if this fails.
+/// The title asks for 32 MiB and stops if this fails. On PC we keep at least
+/// 128 MiB of in-flight staging headroom so a single 32 MiB read or a burst of
+/// slow BCPack textures never starves all 11 other workers from reading
+/// geometry/interior chunks (`levels.rpf`).
 extern "system" fn set_staging_buffer_size(_: Factory, size: u32) -> HRESULT {
-    tracing::info!(size, "dstorage: staging buffer size");
+    let effective = u64::from(size).max(128 << 20);
+    tracing::info!(size, effective, "dstorage: staging buffer size");
     if let Some(scheduler) = scheduler() {
-        scheduler.lock().staging = u64::from(size);
+        scheduler.lock().staging = effective;
     }
     S_OK
 }
@@ -260,6 +272,7 @@ static FACTORY_VTABLE: Methods<16> = Methods([
 
 struct File {
     file: std::fs::File,
+    overlapped: bool,
 }
 
 static FILE_VTABLE: Methods<8> = Methods([
@@ -343,7 +356,12 @@ struct Lanes {
     /// Bytes of staging held by running requests, and the limit.
     staged: u64,
     staging: u64,
-    /// A start waited for staging space since the last finish.
+    /// Concurrent CPU-heavy BCPack decodes in flight and cap so at least half
+    /// the worker pool + CPU cores stay available for fast `levels.rpf`
+    /// geometry/interior/phone reads and the title's render/submit threads.
+    bcpack_in_flight: usize,
+    bcpack_limit: usize,
+    /// A start waited for staging space or BCPack cap since the last finish.
     starved: bool,
     /// Weighted round robin: each class's virtual time (bytes × cost), and
     /// the time of the last start; within a class, the lane clock of the
@@ -419,6 +437,7 @@ fn scheduler() -> Option<&'static Scheduler> {
     static STARTED: std::sync::Once = std::sync::Once::new();
     let scheduler = SCHEDULER
         .get_or_init(|| {
+            let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
             Some(Scheduler {
                 lanes: Mutex::new(Lanes {
                     lanes: HashMap::new(),
@@ -426,6 +445,8 @@ fn scheduler() -> Option<&'static Scheduler> {
                     next_seq: 0,
                     staged: 0,
                     staging: STAGING,
+                    bcpack_in_flight: 0,
+                    bcpack_limit: (workers / 2).max(2),
                     starved: false,
                     clock: [0; 3],
                     now: 0,
@@ -609,25 +630,50 @@ impl Lanes {
 
     /// Starts the next read of the class with the least virtual time, from
     /// its lane that has started the fewest bytes, if the staging buffer
-    /// has room for it (or nothing else holds any).
+    /// has room for it (or nothing else holds any) and the BCPack concurrency
+    /// cap allows it.
     fn start(&mut self) -> Option<Job> {
-        let busy = || self.lanes.iter().filter(|(_, l)| !l.reads.is_empty());
-        let (_, class) = busy().map(|(_, l)| (self.clock[l.class], l.class)).min()?;
-        let (_, _, id) = busy()
-            .filter(|(_, l)| l.class == class)
+        let bcpack_full = self.bcpack_in_flight >= self.bcpack_limit;
+        let can_run = |l: &Lane| -> bool {
+            let Some(&(_, req)) = l.reads.front() else {
+                return false;
+            };
+            if bcpack_full && req.options & BCPACK != 0 {
+                return false;
+            }
+            let staging = staging_bytes(&req);
+            self.staged == 0 || self.staged + staging <= self.staging
+        };
+        let (_, class) = self
+            .lanes
+            .values()
+            .filter(|l| can_run(l))
+            .map(|l| (self.clock[l.class], l.class))
+            .min()
+            .or_else(|| {
+                if self.lanes.values().any(|l| !l.reads.is_empty()) {
+                    self.starved = true;
+                    if !bcpack_full {
+                        self.refused += 1;
+                    }
+                }
+                None
+            })?;
+        let (_, _, id) = self
+            .lanes
+            .iter()
+            .filter(|(_, l)| l.class == class && can_run(l))
             .filter_map(|(&id, l)| Some((l.clock, l.reads.front()?.0, id)))
             .min()?;
         let lane = self.lanes.get_mut(&id)?;
         let &(seq, request) = lane.reads.front()?;
         let staging = staging_bytes(&request);
-        if self.staged > 0 && self.staged + staging > self.staging {
-            self.starved = true;
-            self.refused += 1;
-            return None;
-        }
         lane.reads.pop_front();
         lane.running.insert(seq);
         self.staged += staging;
+        if request.options & BCPACK != 0 {
+            self.bcpack_in_flight += 1;
+        }
         let size = u64::from(request.destination_size.max(request.source_size)).max(1);
         self.now = self.clock[class];
         self.clock[class] += size * COST[class];
@@ -643,6 +689,9 @@ impl Lanes {
 
     fn finish(&mut self, job: &Job, result: Result<(), HRESULT>) {
         self.staged -= job.staging;
+        if job.request.options & BCPACK != 0 {
+            self.bcpack_in_flight = self.bcpack_in_flight.saturating_sub(1);
+        }
         if let Some(lane) = self.lanes.get_mut(&job.lane) {
             lane.running.remove(&job.seq);
             if let Err(hr) = result {
@@ -1167,6 +1216,70 @@ fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
 /// Nanoseconds workers spent reading files, for the debug summary.
 static READING: AtomicU64 = AtomicU64::new(0);
 
+/// Concurrent overlapped read at `offset` using a per-thread manual-reset
+/// Windows event so all worker threads read `.rpf` archives in true parallel.
+fn read_overlapped(handle: *mut c_void, mut offset: u64, out: &mut [u8]) -> Result<(), HRESULT> {
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_HANDLE_EOF, ERROR_IO_PENDING, HANDLE};
+    use windows_sys::Win32::Storage::FileSystem::ReadFile;
+    use windows_sys::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
+    use windows_sys::Win32::System::Threading::CreateEventW;
+
+    struct ThreadEvent(HANDLE);
+    impl Drop for ThreadEvent {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: owned event handle created by this thread.
+                unsafe { CloseHandle(self.0) };
+            }
+        }
+    }
+    thread_local! {
+        static EVENT: ThreadEvent = ThreadEvent(
+            // SAFETY: creates an unnamed manual-reset event for this worker thread.
+            unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) }
+        );
+    }
+
+    EVENT.with(|ev| {
+        let mut done = 0usize;
+        while done < out.len() {
+            let chunk = (out.len() - done).min(u32::MAX as usize) as u32;
+            let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
+            ov.Anonymous.Anonymous.Offset = offset as u32;
+            ov.Anonymous.Anonymous.OffsetHigh = (offset >> 32) as u32;
+            ov.hEvent = ev.0;
+            let mut read = 0u32;
+            // SAFETY: valid overlapped handle, valid buffer slice, and valid OVERLAPPED.
+            let ok = unsafe { ReadFile(handle as HANDLE, out[done..].as_mut_ptr(), chunk, &mut read, &mut ov) };
+            if ok == 0 {
+                let err = std::io::Error::last_os_error();
+                let code = err.raw_os_error().unwrap_or(0) as u32;
+                if code == ERROR_IO_PENDING {
+                    // SAFETY: ReadFile returned ERROR_IO_PENDING on this handle and OVERLAPPED.
+                    let waited = unsafe { GetOverlappedResult(handle as HANDLE, &ov, &mut read, 1) };
+                    if waited == 0 {
+                        let werr = std::io::Error::last_os_error();
+                        if werr.raw_os_error() == Some(ERROR_HANDLE_EOF as i32) {
+                            return Err(END_OF_FILE);
+                        }
+                        return Err(from_win32(&werr));
+                    }
+                } else if code == ERROR_HANDLE_EOF {
+                    return Err(END_OF_FILE);
+                } else {
+                    return Err(from_win32(&err));
+                }
+            }
+            if read == 0 {
+                return Err(END_OF_FILE);
+            }
+            done += read as usize;
+            offset += u64::from(read);
+        }
+        Ok(())
+    })
+}
+
 /// Fills `out` (the source size) from the request's file or memory.
 fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     if request.options & MEMORY_SOURCE != 0 {
@@ -1175,19 +1288,21 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         return Ok(());
     }
     // SAFETY: a file object we created; the title keeps it open.
-    let file = &unsafe { &*request.source.cast::<Instance<File>>() }
-        .state
-        .file;
+    let file_state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
     let started = std::time::Instant::now();
-    let mut done = 0;
-    let result = loop {
-        if done == out.len() {
-            break Ok(());
-        }
-        match file.seek_read(&mut out[done..], request.offset + done as u64) {
-            Ok(0) => break Err(END_OF_FILE),
-            Ok(n) => done += n,
-            Err(error) => break Err(from_win32(&error)),
+    let result = if file_state.overlapped {
+        read_overlapped(file_state.file.as_raw_handle(), request.offset, out)
+    } else {
+        let mut done = 0;
+        loop {
+            if done == out.len() {
+                break Ok(());
+            }
+            match file_state.file.seek_read(&mut out[done..], request.offset + done as u64) {
+                Ok(0) => break Err(END_OF_FILE),
+                Ok(n) => done += n,
+                Err(error) => break Err(from_win32(&error)),
+            }
         }
     };
     READING.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -1615,6 +1730,8 @@ mod tests {
             next_seq: 0,
             staged: 0,
             staging,
+            bcpack_in_flight: 0,
+            bcpack_limit: usize::MAX,
             starved: false,
             clock: [0; 3],
             now: 0,

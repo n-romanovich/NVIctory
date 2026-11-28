@@ -30,6 +30,7 @@
 // than when the recording thread did it all; with a backlog it is earlier,
 // since the pass has the whole frame instead of a slice of it.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
@@ -98,7 +99,12 @@ struct Ready {
 // by nobody until it is taken out.
 unsafe impl Send for Ready {}
 
-static READY: Mutex<Vec<Ready>> = Mutex::new(Vec::new());
+/// Maximum upload lists attached to a single GPU submission so a burst of
+/// background texture uploads (~48 MiB each) spreads across the frame's
+/// 9-10 submissions instead of causing multi-hundred-ms `settle(WHY_READ)` stalls.
+const MAX_LISTS_PER_SUBMIT: usize = 3;
+
+static READY: Mutex<VecDeque<Ready>> = Mutex::new(VecDeque::new());
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -163,7 +169,7 @@ impl Batch {
         STATS[5].fetch_add(left, Relaxed);
         list.close();
         let heap = HeldHeap::new(crate::descriptor::heap(self.heap));
-        lock(&READY).push(Ready { list, publish, _heap: heap });
+        lock(&READY).push_back(Ready { list, publish, _heap: heap });
     }
 }
 
@@ -181,7 +187,11 @@ pub(crate) fn take_ready() -> Vec<HostList> {
     if JOB.get().is_none() {
         return Vec::new();
     }
-    let ready = std::mem::take(&mut *lock(&READY));
+    let ready: Vec<Ready> = {
+        let mut queue = lock(&READY);
+        let take = queue.len().min(MAX_LISTS_PER_SUBMIT);
+        queue.drain(..take).collect()
+    };
     STATS[2].fetch_add(ready.len() as u64, Relaxed);
     ready
         .into_iter()

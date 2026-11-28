@@ -2740,7 +2740,7 @@ impl HostHeap {
             if later
                 && keep_views()
                 && view_at(made[index as usize] as u32, (made[index as usize] >> 32) as u32)
-                    .is_some_and(|old| same_placed_texture(&old, &view))
+                    .is_some_and(|old| same_placed_texture_kind(&old, &view))
             {
                 KEPT_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 #[cfg(feature = "diagnostics")]
@@ -4114,10 +4114,27 @@ fn keep_views() -> bool {
 /// Whether both are shader views of one texture the title placed in
 /// memory: the same address and the same resource description, whatever
 /// part of it each shows.
+#[cfg(test)]
 fn same_placed_texture(a: &View, b: &View) -> bool {
     match (a, b) {
         (View::Placed(false, resource, desc), View::Placed(false, other, other_desc)) => {
             resource[0] != 1 && resource == other && desc[10..12] == other_desc[10..12]
+        }
+        _ => false,
+    }
+}
+
+/// Whether both are shader views of compatible placed textures (same dimension,
+/// array/depth, and DXGI format): keeps showing the previous live SRV for the
+/// 1-2 frames while a newly streamed LOD allocation is uploaded by `heap_worker`,
+/// preventing character faces from flashing null (red/black) on LOD upgrades.
+fn same_placed_texture_kind(a: &View, b: &View) -> bool {
+    match (a, b) {
+        (View::Placed(false, resource, _), View::Placed(false, other, _)) => {
+            resource[0] != 1
+                && resource[0] == other[0]
+                && resource[7] == other[7]
+                && resource[8] == other[8]
         }
         _ => false,
     }
