@@ -2,7 +2,7 @@
 
 ![Platform: Windows x64 D3D12](https://img.shields.io/badge/platform-Windows%20x64%20%7C%20D3D12-1f2937) ![GPU: NVIDIA RTX Wave32](https://img.shields.io/badge/GPU-NVIDIA%20RTX%20Wave32-76b900) ![Rust: Edition 2024](https://img.shields.io/badge/Rust-Edition%202024-b7410e) ![Wave32 Oracle: 64/64 Verified](https://img.shields.io/badge/Wave32%202D%20oracle-64%2F64%20verified-0f766e) ![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-374151)
 
-**NVIctory** is a native Windows x64 and Direct3D 12 compatibility layer engineered specifically for **NVIDIA GeForce RTX** graphics cards (Blackwell, Ada Lovelace, Ampere, and Turing). Forked from [Marvisak/VIctory](https://github.com/Marvisak/VIctory), it runs user-supplied Xbox Series X|S titles directly on the host x86-64 processor while translating D3D12.X command lists, virtual memory remappings, and RDNA2 Wave64 shaders into validated Shader Model 6.6+ DXIL for NVIDIA Wave32 hardware.
+**NVIctory** is a native Windows x64 and Direct3D 12 GDK compatibility layer engineered specifically for **NVIDIA GeForce RTX** graphics cards (Blackwell, Ada Lovelace, Ampere, and Turing). Forked from [Marvisak/VIctory](https://github.com/Marvisak/VIctory), it runs user-supplied Xbox Series X|S titles directly on the host x86-64 processor while translating `XGameRuntime` services, `d3d12_xs` command lists, virtual memory remappings, and RDNA2 Wave64 shaders into validated Shader Model 6.6+ DXIL for NVIDIA Wave32 hardware.
 
 NVIctory prioritizes **full-fidelity native rendering on NVIDIA RTX**: every lighting, shadow, and post-processing pass runs cleanly at native 4K Series X resolution without black shadow bands, dropped compute pipelines, or disabled rendering stages.
 
