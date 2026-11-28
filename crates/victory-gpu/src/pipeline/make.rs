@@ -53,10 +53,30 @@ pub(crate) fn shaders(p: &Pending) -> &[Arc<Shader>] {
     &p.shaders
 }
 
+/// Status of a host pipeline build without blocking the caller.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BuildStatus {
+    Pending,
+    Ready,
+    Failed,
+}
+
+/// Whether any shader container in `shaders` carries the ASCII substring `needle`
+/// (e.g. `b"CS_RaytracingResolve"`).
+fn named(shaders: &[Arc<Shader>], needle: &[u8]) -> bool {
+    !needle.is_empty()
+        && shaders
+            .iter()
+            .any(|s| s.container.windows(needle.len()).any(|w| w == needle))
+}
+
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
     shaders: Vec<Arc<Shader>>,
     pub(crate) graphics: Option<Box<GraphicsState>>,
+    /// Per-material ray-tracing resolve compute shaders compile asynchronously
+    /// on a dedicated background tier and never stall the frame's wait budget.
+    no_wait: bool,
     queue_state: AtomicU8,
     made: OnceLock<Option<HostPipeline>>,
     /// What identifies it across runs (shader containers and state), and
@@ -89,11 +109,13 @@ impl Pending {
             key.update(s.hash.as_bytes());
         }
         key.update(graphics.as_ref().map(|g| g.describe()).unwrap_or_default().as_bytes());
+        let no_wait = named(&shaders, b"CS_RaytracingResolve");
         Pending {
             formats: graphics.as_ref().map_or([0; 9], |g| g.formats()),
             variant: OnceLock::new(),
             shaders,
             graphics,
+            no_wait,
             queue_state: AtomicU8::new(NOT_QUEUED),
             made: OnceLock::new(),
             key: key.finalize().to_hex()[..32].to_owned(),
@@ -185,8 +207,12 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         super::library::note_used(&p.key);
     }
     if p.made.get().is_none() {
-        start(p, REQUESTED);
-        wait(p, crate::frame::current());
+        if p.no_wait {
+            start(p, RT_RESOLVE);
+        } else {
+            start(p, REQUESTED);
+            wait(p, crate::frame::current());
+        }
     }
     let made = p.made.get()?.as_ref();
     // The first time the made pipeline goes to a draw or dispatch: noted
@@ -255,11 +281,28 @@ fn variant<'a>(p: &'a Arc<Pending>, g: &GraphicsState, bound: &TargetFormats) ->
     p
 }
 
-/// Makes `p` on this thread if it is not made yet (waiting for a worker
-/// that is making it); whether it has a host pipeline.
-pub(crate) fn now(p: &Arc<Pending>) -> bool {
-    p.make();
-    p.made.get().is_some_and(|made| made.is_some())
+/// Non-blocking status check for `p`.
+pub(crate) fn status(p: &Pending) -> BuildStatus {
+    match p.made.get() {
+        None => BuildStatus::Pending,
+        Some(Some(_)) => BuildStatus::Ready,
+        Some(None) => BuildStatus::Failed,
+    }
+}
+
+/// Queues a BVH builder pipeline asynchronously at creation time so all
+/// builder stages compile during loading instead of stalling the first world frame.
+pub(crate) fn queue_builder(p: &Arc<Pending>) {
+    if !p.shaders.is_empty() && p.made.get().is_none() {
+        start(p, EARLY);
+    }
+}
+
+/// Promotes a still-pending pipeline to high priority without blocking the caller.
+pub(crate) fn promote(p: &Arc<Pending>) {
+    if !p.shaders.is_empty() && p.made.get().is_none() {
+        start(p, REQUESTED);
+    }
 }
 
 /// At the title's creation of a pipeline: starts it at once if an earlier
@@ -341,12 +384,14 @@ fn wait(p: &Pending, frame: u64) {
 
 const NOT_QUEUED: u8 = 0;
 const EARLY: u8 = 1;
-const REQUESTED: u8 = 2;
-const MAKING: u8 = 3;
+const RT_RESOLVE: u8 = 2;
+const REQUESTED: u8 = 3;
+const MAKING: u8 = 4;
 
 struct Queue {
     early: VecDeque<Arc<Pending>>,
     early_depth: VecDeque<Arc<Pending>>,
+    rt_resolve: VecDeque<Arc<Pending>>,
     requested: VecDeque<Arc<Pending>>,
 }
 
@@ -355,6 +400,7 @@ impl Queue {
         Self {
             early: VecDeque::new(),
             early_depth: VecDeque::new(),
+            rt_resolve: VecDeque::new(),
             requested: VecDeque::new(),
         }
     }
@@ -369,6 +415,8 @@ impl Queue {
         p.queue_state.store(priority, Ordering::Relaxed);
         if priority == REQUESTED {
             self.requested.push_back(p.clone());
+        } else if priority == RT_RESOLVE {
+            self.rt_resolve.push_back(p.clone());
         } else if p.graphics.as_ref().is_some_and(|state| state.writes_depth_only()) {
             // Shadow maps and depth prepasses supply several later draws. Rebuild
             // their previously used PSOs first while no draw is requesting one.
@@ -380,11 +428,18 @@ impl Queue {
     }
 
     fn pop(&mut self) -> Option<Arc<Pending>> {
-        let p = self.requested.pop_front().or_else(|| {
-            // An early entry can have been promoted and claimed already.
-            std::iter::from_fn(|| self.early_depth.pop_front().or_else(|| self.early.pop_front()))
-                .find(|p| p.queue_state.load(Ordering::Relaxed) == EARLY)
-        })?;
+        let p = self
+            .requested
+            .pop_front()
+            .or_else(|| {
+                std::iter::from_fn(|| self.rt_resolve.pop_front())
+                    .find(|p| p.queue_state.load(Ordering::Relaxed) == RT_RESOLVE)
+            })
+            .or_else(|| {
+                // An early entry can have been promoted and claimed already.
+                std::iter::from_fn(|| self.early_depth.pop_front().or_else(|| self.early.pop_front()))
+                    .find(|p| p.queue_state.load(Ordering::Relaxed) == EARLY)
+            })?;
         p.queue_state.store(MAKING, Ordering::Relaxed);
         Some(p)
     }

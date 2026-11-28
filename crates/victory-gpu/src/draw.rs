@@ -1547,20 +1547,35 @@ impl State {
     /// For a shader that reads title memory by address
     /// ([`crate::memory`]): its directory, fault notes and view slots,
     /// with the pages of the root views the list has set made ready.
-    fn memory_ready(&self, list: &HostList, compute: bool, writes: bool) -> Option<crate::memory::Ready> {
+    fn memory_ready(
+        &self,
+        list: &HostList,
+        compute: bool,
+        writes: bool,
+        root_uavs: &[(u8, u32)],
+    ) -> Option<crate::memory::Ready> {
         let heap = match self.heaps[0] {
             0 => None,
             h => crate::descriptor::heap(h as This).host(),
         }?;
-        let (mut addresses, mut constants) = (Vec::new(), Vec::new());
-        for root in self.roots_ref(compute) {
+        let (mut addresses, mut written, mut constants) = (Vec::new(), Vec::new(), Vec::new());
+        for (slot, root) in self.roots_ref(compute).iter().enumerate() {
             match root {
-                Root::View(address) => addresses.push(*address),
+                Root::View(address) => {
+                    addresses.push(*address);
+                    if writes
+                        && root_uavs
+                            .iter()
+                            .any(|&(s, _)| s as usize == slot && s != victory_shader::emit::SLOT_FAULTS)
+                    {
+                        written.push(*address);
+                    }
+                }
                 Root::Constants(values) => constants.extend_from_slice(values),
                 _ => {}
             }
         }
-        crate::memory::ready(list, heap, &addresses, &constants, writes)
+        crate::memory::ready(list, heap, &addresses, &written, &constants, writes)
     }
 
     /// The bound heap holding `handle`.
@@ -1736,9 +1751,10 @@ impl State {
         // slots).
         let spans = if table_stages() { stage_spans(p) } else { Vec::new() };
         let mut staged: Vec<(u64, u32)> = Vec::new();
+        let is_builder = crate::pipeline::is_builder(self.pipeline as This);
         for stage in &p.stages {
             let t = stage.translated();
-            STORES.set(t.stores);
+            STORES.set(t.stores && !is_builder);
             let made = self.tables(list, &t.used, &t.host.root_indexed_views, &t.host.half_views, compute, &spans, &mut staged);
             STORES.set(true);
             if made.iter().any(|m| m.1 == u32::MAX) {
@@ -1754,7 +1770,7 @@ impl State {
                 && !crate::pipeline::builder_quarantined(self.pipeline as This);
             // Title memory by address: what the shader finds it by.
             let memory = if t.host.root_srvs.contains(&victory_shader::emit::SLOT_MEMORY) {
-                let Some(ready) = self.memory_ready(list, compute, writes) else {
+                let Some(ready) = self.memory_ready(list, compute, writes, &stage.root_uavs) else {
                     once!("a shader that reads title memory by address without a view heap to hold its views: the draw is dropped");
                     return false;
                 };
@@ -1889,7 +1905,15 @@ impl State {
                         None
                     }
                 };
-                if !self.root_uav(list, address, param, compute, writes) {
+                // Builder dispatches write BVH structures and scratch memory
+                // that stay on the GPU; only small (`<= 256 KiB`) title buffers
+                // (e.g. compacted-size query results) are copied back to title RAM.
+                let uav_writes = writes
+                    && (!is_builder
+                        || address.is_some_and(|a| {
+                            crate::shadow::in_buffer(a, 1).is_some_and(|(_, len)| len <= 256 << 10)
+                        }));
+                if !self.root_uav(list, address, param, compute, uav_writes) {
                     return false;
                 }
             }

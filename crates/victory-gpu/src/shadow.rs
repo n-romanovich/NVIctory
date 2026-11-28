@@ -4457,6 +4457,18 @@ pub(crate) fn spans() -> Vec<(u64, u64, bool)> {
     spans
 }
 
+/// The span `(start, len)` of the innermost title buffer holding
+/// `[address, address + len)`, if one exists.
+pub(crate) fn in_buffer(address: u64, len: u64) -> Option<(u64, u64)> {
+    let end = address.checked_add(len.max(1))?;
+    buffers()
+        .range(..=(address, usize::MAX))
+        .rev()
+        .take(256)
+        .find(|(_, e)| e.end >= end)
+        .map(|(k, e)| (k.0, e.end - k.0))
+}
+
 /// The copy of the innermost title buffer holding `[address, address +
 /// len)`, made on first use. A `len` of 0 or 1 is an ask without a length
 /// (a root view: the caller reads on to the copy's end).

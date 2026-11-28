@@ -366,12 +366,21 @@ pub(crate) fn builder_off(why: &'static str) {
     }
 }
 
+/// Whether the BVH structure builder is enabled (on by default; set
+/// `VICTORY_BVH_BUILDER=0` to disable).
+#[cfg(windows)]
+fn builder_enabled() -> bool {
+    static ALLOWED: OnceLock<bool> = OnceLock::new();
+    *ALLOWED.get_or_init(|| std::env::var_os("VICTORY_BVH_BUILDER").is_none_or(|v| v != "0"))
+}
+
 /// At a dispatch of a builder pipeline: whether the builder runs (see
-/// [`Builder`]).
+/// [`Builder`]). Never blocks the recording thread for synchronous PSO
+/// compilation; instead promotes still-compiling builder stages in the
+/// background and waits until all stages are ready.
 #[cfg(windows)]
 pub(crate) fn builder_runs() -> bool {
-    static ALLOWED: OnceLock<bool> = OnceLock::new();
-    if !*ALLOWED.get_or_init(|| std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1")) {
+    if !builder_enabled() {
         return false;
     }
     let mut b = BUILDER.lock().unwrap_or_else(|e| e.into_inner());
@@ -381,17 +390,31 @@ pub(crate) fn builder_runs() -> bool {
     if b.whole {
         return true;
     }
-    let missing = b.pipelines.iter().filter(|p| !make::now(p)).count();
-    if missing > 0 {
-        b.off = true;
-        for p in b.pipelines.iter().filter(|p| !make::now(p)) {
-            tracing::warn!(shaders = ?make::shaders(p), "a builder pipeline with no host pipeline");
+    let mut failed = 0usize;
+    let mut pending = 0usize;
+    for p in &b.pipelines {
+        match make::status(p) {
+            make::BuildStatus::Ready => {}
+            make::BuildStatus::Pending => {
+                make::promote(p);
+                pending += 1;
+            }
+            make::BuildStatus::Failed => {
+                tracing::warn!(shaders = ?make::shaders(p), "a builder pipeline with no host pipeline");
+                failed += 1;
+            }
         }
+    }
+    if failed > 0 {
+        b.off = true;
         tracing::warn!(
-            missing,
+            missing = failed,
             of = b.pipelines.len(),
             "the ray-tracing structure builder stays off: not all of its programs have a host pipeline, and its stages run all or none"
         );
+        return false;
+    }
+    if pending > 0 {
         return false;
     }
     tracing::info!(
@@ -617,7 +640,12 @@ fn hand_out(
     let builder = of_builder(&shaders);
     #[cfg(windows)]
     if builder {
-        // Another stage: the group is looked at again at its next dispatch.
+        // Another stage: pre-queue asynchronously when BVH builder is enabled
+        // so all 53 builder PSOs compile during loading instead of stalling the
+        // first world frame.
+        if builder_enabled() {
+            make::queue_builder(&host);
+        }
         let mut b = BUILDER.lock().unwrap_or_else(|e| e.into_inner());
         b.pipelines.push(host.clone());
         b.whole = false;

@@ -1,50 +1,31 @@
 //! Title memory by address, for translated shaders that read and write
 //! through raw 40-bit addresses (`victory_shader::emit::SLOT_MEMORY`: the
 //! console's ray-tracing structure builder and the programs that walk its
-//! structures; the structures themselves lie in plain title memory, in no
-//! buffer object).
+//! structures; the structures themselves lie in plain title memory, outside
+//! buffer objects).
 //!
-//! The copies are the ones every other access uses ([`crate::shadow`]: a
-//! title buffer's copy, or the 4 MiB window of memory outside buffers), so
-//! a root view and a raw address reach the same host bytes. This module
-//! keeps what a shader needs to find them:
-//!
-//! - the **directory**: per 64 KiB page of title address space the number
-//!   of the copy that holds the page (0: none) and the page's byte offset
-//!   in it; one buffer for all lists, entries only ever go from empty to
-//!   filled;
-//! - per view heap a run of slots with a raw unordered access view of each
-//!   numbered copy (slot 0 of the run: a null view, for pages without a
-//!   copy);
-//! - the **faults**: the page numbers shaders found empty, read back here
-//!   once a frame, so the copies exist from the next frame on. A pointer a
-//!   shader takes out of memory cannot be known before it runs; the
-//!   addresses a dispatch is given as root views are made ready before it.
-//!
-//! **A page that is not there when a shader touches it is a lost access**:
-//! the read gives 0, the store is dropped, and the fault note only helps
-//! the next frame. For the structure builder that is the same as a dropped
-//! stage, so before a dispatch the host makes ready everything it can see
-//! the dispatch name: the whole copy around each root view, around each
-//! pair of root constants that is a title address and around each root
-//! constant that is one in 256-byte units (the builder passes structures
-//! all three ways), and the 4 MiB after each (a structure may cross a
-//! window's end).
-//! shortcut: what a stage reaches only through pointers it reads out of
-//! memory (InitHeaders' table of structure addresses, LoadInstances'
-//! instance records) is not made ready unless something else named it;
-//! the fault count in the log says whether that happens. The whole answer
-//! is the extent of the title's allocation around an address, which the
-//! memory module of the layer knows and this one does not ask yet.
-//!
-//! shortcut: a copy that is numbered is kept for the rest of the run, and
-//! each view heap grows its descriptor run as more copies are needed.
-//! Every dispatch of such a shader brings its addressable copies up to
-//! date and, if it can store, declares all of them written (the bytes are
-//! compared on the CPU afterwards, as for any unordered access view): a
-//! dirty-page mask written by the shader would bound both.
+//! Architecture:
+//! - **Title buffer pages**: a 64 KiB page wholly inside a title buffer maps to
+//!   that buffer's [`Shadow`] copy so root views and raw addresses alias the
+//!   exact same GPU bytes.
+//! - **VRAM Arenas**: pages outside title buffers live in dedicated 64 MiB
+//!   device-local (`D3D12_HEAP_TYPE_DEFAULT`) UAV arenas, NOT 4 MiB title-RAM
+//!   shadow windows. Initial bytes and CPU write-watched changes upload via
+//!   `CopyBufferRegion` + deferred submission fills (`HostList::defer_fill`),
+//!   while GPU-built/unpacked BVH structures remain resident in VRAM without
+//!   ever being overwritten by stale title memory or copied back into live
+//!   title objects.
+//! - **ReBAR Directory**: the 16 MiB page directory uses `gpu_upload_buffer`
+//!   (VRAM-resident on ReBAR GPUs, falling back to `shared_buffer`) with a CPU
+//!   mirror so the host never reads back write-combined VRAM.
+//! - **Bounded Writeback**: only small title buffers (`<= 256 KiB`) explicitly
+//!   bound as written root UAVs by the builder (e.g. compacted size queries)
+//!   are copied back to title memory via `gpu_writes`.
+//! - **Bounded Faults**: fault-allocated arena pages are capped at `FAULT_MB`
+//!   (512 MiB) with FIFO eviction (`FAULT_YOUNG = 128` frames) and at most
+//!   `FAULTS_PER_FRAME` (128) new fault pages per frame.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use victory_shader::emit::{MEMORY_FAULTS, MEMORY_PAGES};
@@ -56,201 +37,600 @@ use crate::shadow::Shadow;
 
 /// Initial reserved slot count for the raw-memory descriptor run (one null slot + copies).
 const FIRST_RAW_PAGE_SLOTS: u32 = 1024;
-/// A window of memory outside buffers (`shadow.rs`).
-const CELL: u64 = 4 << 20;
-/// A directory page.
+/// A directory page (64 KiB).
 const PAGE: u64 = 1 << 16;
+/// Size of one device-local VRAM arena (64 MiB = 1,024 pages).
+const ARENA: u64 = 64 << 20;
+/// Maximum arena pages held in total (3 GiB).
+const MOST_PAGES: usize = (3usize << 30) / PAGE as usize;
+/// Maximum arena pages held purely from shader faults (512 MiB).
+const FAULT_MB: usize = 512;
+const FAULT_PAGES: usize = (FAULT_MB << 20) / PAGE as usize;
+/// Minimum age in frames before a fault-held arena page can be evicted.
+const FAULT_YOUNG: u64 = 128;
+/// Maximum fault pages materialized per frame.
+const FAULTS_PER_FRAME: usize = 128;
+/// Largest title buffer whose builder UAV writes are copied back to title RAM.
+const BACK_MAX: u64 = 256 << 10;
+/// Largest packed ("dehydrated") BVH structure recognized by header.
+const PACKED_MAX: u64 = 64 << 20;
+/// Bytes around a builder read view / written view outside buffers made ready.
+const VIEW_SPAN: u64 = 256 << 10;
+const BUILT_SPAN: u64 = 4 << 20;
+/// Minimum free arena pages kept ready for builder dispatches.
+const SPARE_PAGES: usize = 512;
 
-struct Memory {
-    /// Buffer, its mapping, its GPU address.
-    directory: (ID3D12Resource, *mut u32, u64),
-    faults: (ID3D12Resource, *mut u32, u64),
-    /// Copy `n` is `copies[n - 1]`.
-    copies: Vec<Arc<Shadow>>,
-    /// Shadow IDs are unique for the lifetime of a backing, including after
-    /// the guest reuses its address.
-    numbers: HashMap<u64, usize>,
-    /// Per host view heap (by address): (first slot, reserved slots, populated copies).
-    /// Older reservations remain valid for earlier lists until the heap is destroyed.
-    heaps: HashMap<usize, (u32, u32, u32)>,
-    /// The frame the faults were last read in.
-    frame: u64,
-    /// Pages asked for this frame that are not the title's memory.
-    refused: std::collections::HashSet<u64>,
+/// A numbered backing copy exposed in the raw-memory descriptor run.
+enum CopySlot {
+    /// A title buffer's shadow copy.
+    Shadow(Arc<Shadow>),
+    /// A 64 MiB device-local VRAM arena for raw-address pages outside buffers.
+    Arena(ID3D12Resource),
 }
 
-// SAFETY: the mappings are of buffers the struct owns; all access is under
-// the mutex.
+impl CopySlot {
+    fn resource(&self) -> &ID3D12Resource {
+        match self {
+            CopySlot::Shadow(s) => &s.buffer,
+            CopySlot::Arena(r) => r,
+        }
+    }
+
+    fn byte_len(&self) -> u64 {
+        match self {
+            CopySlot::Shadow(s) => s.span().1,
+            CopySlot::Arena(_) => ARENA,
+        }
+    }
+}
+
+/// Metadata for a 64 KiB title page mapped into a VRAM arena.
+struct HeldPage {
+    /// Index in `Memory::copies` (an `Arena`).
+    copy: usize,
+    /// Byte offset inside that arena (multiple of `PAGE`).
+    offset: u64,
+    /// Write-watch asking number when last uploaded (0: never uploaded yet).
+    taken: u64,
+    /// Last frame checked against `watch::writes`.
+    looked: u64,
+    /// Frame when this page was placed.
+    born: u64,
+    /// Unique holding serial (distinguishes re-mapped pages in FIFO queues).
+    serial: u64,
+    /// True if placed solely from a shader fault (eligible for FIFO eviction).
+    from_fault: bool,
+    /// True if queued to be uploaded on the next command list submission.
+    dirty: bool,
+}
+
+/// A packed ("dehydrated") bottom-level structure seen at a builder root view.
+struct PackedStruct {
+    frame: u64,
+    header: u64,
+}
+
+struct Memory {
+    /// Directory buffer, write-combined GPU mapping, GPU virtual address, and
+    /// CPU mirror (`MEMORY_PAGES * 2` dwords) so we never read back VRAM.
+    directory: (ID3D12Resource, *mut u32, u64),
+    dir_cpu: Vec<u32>,
+    /// Fault buffer, CPU mapping, GPU virtual address.
+    faults: (ID3D12Resource, *mut u32, u64),
+    /// Copy `n` (1-based in directory) is `copies[n - 1]`.
+    copies: Vec<CopySlot>,
+    /// Title buffer shadow ID -> 0-based index in `copies`.
+    numbers: HashMap<u64, usize>,
+    /// Title page -> arena holding metadata.
+    pages: HashMap<u64, HeldPage>,
+    /// Free arena slots: `(copy_index, byte_offset)`.
+    free: Vec<(usize, u64)>,
+    /// FIFO queue of fault-allocated arena pages: `(title_page, serial)`.
+    fault_order: VecDeque<(u64, u64)>,
+    fault_held: usize,
+    holdings: u64,
+    /// Packed BVH structures seen at builder views.
+    packed: HashMap<u64, PackedStruct>,
+    /// Per host view heap (by address): `(first_slot, reserved_slots, populated_copies)`.
+    heaps: HashMap<usize, (u32, u32, u32)>,
+    /// Last frame faults were drained.
+    frame: u64,
+    /// Pages refused this frame (not committed title memory).
+    refused: HashSet<u64>,
+    /// Number of arenas allocated.
+    arenas: usize,
+    /// Last periodic telemetry report time.
+    last_report: std::time::Instant,
+    report_faults: u64,
+    report_uploads: u64,
+    report_evicts: u64,
+    report_backs: u64,
+}
+
+// SAFETY: the mappings belong to D3D12 buffers owned by `Memory`; all access is
+// serialized under `MEMORY`.
 unsafe impl Send for Memory {}
 
 static MEMORY: Mutex<Option<Memory>> = Mutex::new(None);
 
-/// What a draw binds.
+/// What a draw or dispatch binds.
 pub(crate) struct Ready {
     pub(crate) directory: u64,
     pub(crate) faults: u64,
     /// The view heap slot of the null view; copy `n`'s view is `n` further.
     pub(crate) base: u32,
-    /// Last copy number prepared for this bind. Other recording threads can
-    /// subsequently add mappings to the same directory.
+    /// Last copy number prepared for this bind.
     pub(crate) count: u32,
 }
 
 impl Memory {
     fn new() -> Option<Memory> {
         let host = host()?;
-        let make = |dwords: u64, what: &str| {
-            let (buffer, data) = host.shared_buffer(dwords * 4)?;
-            crate::host::name(&buffer, || format!("title memory by address: {what}"));
-            // SAFETY: a fresh mapping of at least that many bytes.
-            unsafe { std::ptr::write_bytes(data, 0, (dwords * 4) as usize) };
-            // SAFETY: a live buffer.
-            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-            Some((buffer, data.cast::<u32>(), gpu))
+        let dir_dwords = MEMORY_PAGES as usize * 2;
+        let dir_bytes = (dir_dwords * 4) as u64;
+        // Prefer ReBAR VRAM (`gpu_upload_buffer`) so ray-walker directory reads
+        // stay in local VRAM instead of crossing PCIe; fall back to shared.
+        let (dir_buf, dir_ptr, dir_kind) = match host.gpu_upload_buffer(dir_bytes) {
+            Some((b, p)) => (b, p, "VRAM (ReBAR)"),
+            None => {
+                let (b, p) = host.shared_buffer(dir_bytes)?;
+                (b, p, "shared")
+            }
         };
-        tracing::info!("title memory by address: a shader reads or writes through raw addresses");
+        crate::host::name(&dir_buf, || "title memory by address: directory".into());
+        // SAFETY: fresh mapping of `dir_bytes`.
+        unsafe { std::ptr::write_bytes(dir_ptr, 0, dir_bytes as usize) };
+        // SAFETY: live buffer.
+        let dir_gpu = unsafe { dir_buf.GetGPUVirtualAddress() };
+
+        let fault_bytes = u64::from(MEMORY_FAULTS) * 4;
+        let (fault_buf, fault_ptr) = host.shared_buffer(fault_bytes)?;
+        crate::host::name(&fault_buf, || "title memory by address: faults".into());
+        // SAFETY: fresh mapping of `fault_bytes`.
+        unsafe { std::ptr::write_bytes(fault_ptr, 0, fault_bytes as usize) };
+        // SAFETY: live buffer.
+        let fault_gpu = unsafe { fault_buf.GetGPUVirtualAddress() };
+
+        tracing::info!(
+            directory = dir_kind,
+            "title memory by address: VRAM arena allocator active (64 MiB arenas, 512 MiB fault budget)"
+        );
         Some(Memory {
-            directory: make(u64::from(MEMORY_PAGES) * 2, "directory")?,
-            faults: make(u64::from(MEMORY_FAULTS), "faults")?,
+            directory: (dir_buf, dir_ptr.cast::<u32>(), dir_gpu),
+            dir_cpu: vec![0u32; dir_dwords],
+            faults: (fault_buf, fault_ptr.cast::<u32>(), fault_gpu),
             copies: Vec::new(),
             numbers: HashMap::new(),
+            pages: HashMap::new(),
+            free: Vec::new(),
+            fault_order: VecDeque::new(),
+            fault_held: 0,
+            holdings: 0,
+            packed: HashMap::new(),
             heaps: HashMap::new(),
             frame: u64::MAX,
-            refused: Default::default(),
+            refused: HashSet::new(),
+            arenas: 0,
+            last_report: std::time::Instant::now(),
+            report_faults: 0,
+            report_uploads: 0,
+            report_evicts: 0,
+            report_backs: 0,
         })
     }
 
-    /// Gives the page of `address` its copy, if it has none and the memory
-    /// is the title's.
-    fn map(&mut self, address: u64) {
-        let page = address / PAGE;
-        // The last entry stays empty: addresses past the directory read it.
-        if page >= u64::from(MEMORY_PAGES) - 1 {
-            return;
-        }
-        // SAFETY: inside the directory's mapping.
-        let entry = unsafe { self.directory.1.add(page as usize * 2) };
-        // SAFETY: as above.
-        if unsafe { entry.read() } != 0 {
-            return;
-        }
-        let start = page * PAGE;
-        // A shader's pointer, or a constant taken for an address, may be
-        // anything: only memory the title has.
-        if self.refused.contains(&page) {
-            return;
-        }
-        if !crate::texture::committed(start as *const u8, PAGE as usize) {
-            self.refused.insert(page);
-            return;
-        }
-        // The copy a root view at that address would get; a buffer that
-        // ends inside the page is passed over for what holds all of it.
-        let whole = |s: &Arc<Shadow>| s.offset_in(start).is_some_and(|_| s.left(start) >= PAGE);
-        let Some(shadow) = crate::shadow::find(start, 1)
-            .filter(whole)
-            .or_else(|| crate::shadow::find(start, PAGE).filter(whole))
-        else {
-            return;
-        };
-        // SAFETY: a live buffer.
-        let flags = unsafe { shadow.buffer.GetDesc() }.Flags;
-        if flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 {
-            return;
-        }
-        let n = match self.numbers.get(&shadow.id()).copied() {
-            Some(n) => n,
-            None => {
-                // The directory stores a one-based u32 slot; zero is the null view.
-                if u32::try_from(self.copies.len())
-                    .ok()
-                    .and_then(|c| c.checked_add(1))
-                    .is_none()
-                {
-                    return;
-                }
-                let n = self.copies.len();
-                self.numbers.insert(shadow.id(), n);
-                self.copies.push(shadow.clone());
-                // Every page the copy holds whole, not only the one asked
-                // for: a structure is more than 64 KiB.
-                // shortcut: a page of a title buffer inside this one that
-                // has a copy of its own is given this copy too.
-                let (first, len) = shadow.span();
-                let mut at = first.next_multiple_of(PAGE);
-                while at + PAGE <= first + len && at / PAGE < u64::from(MEMORY_PAGES) - 1 {
-                    // SAFETY: inside the directory's mapping.
-                    let other = unsafe { self.directory.1.add((at / PAGE) as usize * 2) };
-                    // SAFETY: as above; the offset first, as below.
-                    unsafe {
-                        if other.read() == 0 {
-                            other.add(1).write_volatile((at - first) as u32);
-                            other.write_volatile(n as u32 + 1);
-                        }
-                    }
-                    at += PAGE;
-                }
-                n
-            }
-        };
-        let offset = shadow.offset_in(start).unwrap_or(0);
-        // The offset first: a shader that sees the number sees it too.
-        // SAFETY: inside the directory's mapping.
+    #[inline]
+    fn dir_copy(&self, page: u64) -> u32 {
+        self.dir_cpu[page as usize * 2]
+    }
+
+    /// Writes `(copy_1based, offset)` to both the CPU mirror and GPU directory.
+    /// Offset is written first so shaders observing a non-zero copy see its offset.
+    #[inline]
+    fn set_dir(&mut self, page: u64, copy_1based: u32, offset: u32) {
+        let idx = page as usize * 2;
+        self.dir_cpu[idx + 1] = offset;
+        self.dir_cpu[idx] = copy_1based;
+        // SAFETY: `page < MEMORY_PAGES` is checked by callers; directory mapping is valid.
         unsafe {
-            entry.add(1).write_volatile(offset as u32);
-            entry.write_volatile(n as u32 + 1);
+            let entry = self.directory.1.add(idx);
+            entry.add(1).write_volatile(offset);
+            entry.write_volatile(copy_1based);
         }
     }
 
-    /// The pages shaders found empty since the last frame.
+    /// Allocates another 64 MiB device-local VRAM arena and adds its 1,024 pages
+    /// to `self.free`.
+    fn alloc_arena(&mut self) -> bool {
+        if self.pages.len() + self.free.len() >= MOST_PAGES {
+            return false;
+        }
+        let Some(host) = host() else {
+            return false;
+        };
+        if u32::try_from(self.copies.len())
+            .ok()
+            .and_then(|c| c.checked_add(1))
+            .is_none()
+        {
+            return false;
+        }
+        let Some(buf) = host.uav_buffer(ARENA) else {
+            return false;
+        };
+        let arena_idx = self.arenas;
+        crate::host::name(&buf, || format!("title memory by address: arena {arena_idx}"));
+        let copy_idx = self.copies.len();
+        self.copies.push(CopySlot::Arena(buf));
+        self.arenas += 1;
+        let pages_in_arena = (ARENA / PAGE) as usize;
+        self.free.reserve(pages_in_arena);
+        for i in (0..pages_in_arena).rev() {
+            self.free.push((copy_idx, i as u64 * PAGE));
+        }
+        true
+    }
+
+    /// Evicts the oldest fault-held arena page if it is at least `FAULT_YOUNG`
+    /// frames old.
+    fn evict_fault_page(&mut self) -> bool {
+        while let Some(&(page, serial)) = self.fault_order.front() {
+            let Some(born) = self
+                .pages
+                .get(&page)
+                .filter(|h| h.serial == serial && h.from_fault)
+                .map(|h| h.born)
+            else {
+                self.fault_order.pop_front();
+                continue;
+            };
+            if self.frame.wrapping_sub(born) < FAULT_YOUNG {
+                return false;
+            }
+            self.fault_order.pop_front();
+            if let Some(held) = self.pages.remove(&page) {
+                self.fault_held = self.fault_held.saturating_sub(1);
+                self.set_dir(page, 0, 0);
+                self.free.push((held.copy, held.offset));
+                self.report_evicts += 1;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Promotes a fault-held page to permanent if a command list explicitly names it.
+    fn adopt(&mut self, page: u64) {
+        if self.fault_held == 0 {
+            return;
+        }
+        if let Some(held) = self.pages.get_mut(&page)
+            && held.from_fault
+        {
+            held.from_fault = false;
+            self.fault_held = self.fault_held.saturating_sub(1);
+        }
+    }
+
+    /// Maps `page` (64 KiB index) either to its containing title buffer's shadow
+    /// or to a 64 KiB slot in a VRAM arena.
+    fn map_page(&mut self, page: u64, from_fault: bool) -> bool {
+        // Below 4 GiB is never valid raw-address GPU memory; last entry stays null.
+        if page < 0x1_0000 || page >= u64::from(MEMORY_PAGES) - 1 {
+            return false;
+        }
+        if self.dir_copy(page) != 0 {
+            if !from_fault {
+                self.adopt(page);
+            }
+            return true;
+        }
+        if self.refused.contains(&page) {
+            return false;
+        }
+        let start = page * PAGE;
+        if !crate::texture::committed(start as *const u8, PAGE as usize) {
+            self.refused.insert(page);
+            return false;
+        }
+        // 1. If the page lies wholly inside an existing title buffer, reuse its shadow
+        //    so root views and raw-address accesses see the exact same GPU buffer.
+        if crate::shadow::in_buffer(start, PAGE).is_some() {
+            let whole = |s: &Arc<Shadow>| s.offset_in(start).is_some_and(|_| s.left(start) >= PAGE);
+            if let Some(shadow) = crate::shadow::find(start, PAGE).filter(whole) {
+                // SAFETY: live buffer.
+                let flags = unsafe { shadow.buffer.GetDesc() }.Flags;
+                if flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 != 0 {
+                    let n = match self.numbers.get(&shadow.id()).copied() {
+                        Some(n) => n,
+                        None => {
+                            if u32::try_from(self.copies.len())
+                                .ok()
+                                .and_then(|c| c.checked_add(1))
+                                .is_none()
+                            {
+                                return false;
+                            }
+                            let n = self.copies.len();
+                            self.numbers.insert(shadow.id(), n);
+                            self.copies.push(CopySlot::Shadow(shadow.clone()));
+                            let (first, len) = shadow.span();
+                            let mut at = first.next_multiple_of(PAGE);
+                            while at + PAGE <= first + len
+                                && at / PAGE < u64::from(MEMORY_PAGES) - 1
+                            {
+                                let p = at / PAGE;
+                                if self.dir_copy(p) == 0 {
+                                    self.set_dir(p, n as u32 + 1, (at - first) as u32);
+                                }
+                                at += PAGE;
+                            }
+                            n
+                        }
+                    };
+                    if self.dir_copy(page) == 0 {
+                        let off = shadow.offset_in(start).unwrap_or(0);
+                        self.set_dir(page, n as u32 + 1, off as u32);
+                    }
+                    return true;
+                }
+            }
+        }
+        // 2. Otherwise, place the page in a 64 KiB slot of a VRAM arena.
+        if from_fault && self.fault_held >= FAULT_PAGES && !self.evict_fault_page() {
+            return false;
+        }
+        if self.free.is_empty() && !self.alloc_arena() {
+            return false;
+        }
+        let Some((copy, offset)) = self.free.pop() else {
+            return false;
+        };
+        self.holdings += 1;
+        let serial = self.holdings;
+        self.pages.insert(
+            page,
+            HeldPage {
+                copy,
+                offset,
+                taken: 0,
+                looked: u64::MAX,
+                born: self.frame,
+                serial,
+                from_fault,
+                dirty: true,
+            },
+        );
+        if from_fault {
+            self.fault_order.push_back((page, serial));
+            self.fault_held += 1;
+        }
+        self.set_dir(page, copy as u32 + 1, offset as u32);
+        true
+    }
+
+    /// Maps `[address, address + len)` up to the first uncommitted page and
+    /// checks write-watch dirty state for any arena pages in that range.
+    fn map_range(&mut self, address: u64, len: u64, force_upload: bool) {
+        let first = address / PAGE;
+        let last = address.saturating_add(len.max(1) - 1) / PAGE;
+        let mut end = first;
+        while end <= last && self.map_page(end, false) {
+            end += 1;
+        }
+        self.check_writes(first, end, force_upload);
+    }
+
+    /// Marks arena pages in `[first, end)` dirty if they have never been
+    /// uploaded, `force` is true, or `watch::writes` reports a CPU write since
+    /// `held.taken`. Unwritten arena pages are NEVER overwritten so GPU-built
+    /// BVH structures stay intact in VRAM.
+    fn check_writes(&mut self, first: u64, end: u64, force: bool) {
+        if first >= end {
+            return;
+        }
+        let frame = self.frame;
+        let need_check = (first..end).any(|p| {
+            self.pages
+                .get(&p)
+                .is_some_and(|h| force || h.taken == 0 || h.looked != frame)
+        });
+        if !need_check {
+            return;
+        }
+        let answer = crate::watch::writes((first * PAGE) as usize, (end * PAGE) as usize, true);
+        let now = answer.as_ref().map_or(1, |a| a.0).max(1);
+        for page in first..end {
+            let Some(held) = self.pages.get_mut(&page) else {
+                continue;
+            };
+            if !force && held.taken != 0 && held.looked == frame {
+                continue;
+            }
+            held.looked = frame;
+            let wrote = answer.as_ref().map(|(_, w)| {
+                w.binary_search_by_key(&(page as usize), |w| w.0)
+                    .map_or(0, |i| w[i].1)
+            });
+            let stale = force || held.taken == 0 || wrote.is_none_or(|w| w > held.taken);
+            if stale {
+                held.taken = now;
+                held.dirty = true;
+            }
+        }
+    }
+
+    /// Drains shader fault notes once per frame (bounded to `FAULTS_PER_FRAME`).
     fn take_faults(&mut self) {
-        let mut pages = Vec::new();
+        let mut raw = Vec::new();
         for i in 1..MEMORY_FAULTS as usize {
-            // SAFETY: inside the faults' mapping; the GPU may be writing,
-            // a number missed now is written again next frame.
+            // SAFETY: inside fault buffer mapping.
             let at = unsafe { self.faults.1.add(i) };
-            // SAFETY: as above.
             let page = unsafe { at.read_volatile() };
             if page != 0 {
-                pages.push(page);
-                // SAFETY: as above.
+                raw.push(u64::from(page));
                 unsafe { at.write_volatile(0) };
             }
         }
-        if !pages.is_empty() {
-            // Each is an access that read 0 or was dropped.
-            static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-            if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 50 {
-                tracing::warn!(
-                    pages = pages.len(),
-                    first = format_args!("{:#x}", u64::from(pages[0]) * PAGE),
-                    "title memory by address: shaders touched pages that had no copy (those accesses read 0 or were dropped); the copies are made now"
-                );
-            }
+        if raw.is_empty() {
+            return;
         }
-        for page in pages {
-            self.map(u64::from(page) * PAGE);
+        raw.sort_unstable();
+        raw.dedup();
+        self.report_faults += raw.len() as u64;
+        let mut made = 0usize;
+        for page in raw {
+            if made >= FAULTS_PER_FRAME {
+                break;
+            }
+            if page < 0x1_0000 || self.dir_copy(page) != 0 {
+                continue;
+            }
+            if self.map_page(page, true) {
+                made += 1;
+                self.check_writes(page, page + 1, true);
+            }
         }
     }
 
-    /// What a dispatch names: the copy around `address` and the 4 MiB
-    /// after it.
-    fn name(&mut self, address: u64) {
-        self.map(address);
-        self.map((address & !(CELL - 1)) + CELL);
+    /// Flushes all dirty arena pages into `list` via batched `CopyBufferRegion`
+    /// + `HostList::defer_fill` (so title memory is copied at submission time).
+    fn flush_dirty_arenas(&mut self, list: &HostList) {
+        let mut by_arena: HashMap<usize, Vec<(u64, u64)>> = HashMap::new();
+        for (&page, held) in &mut self.pages {
+            if held.dirty {
+                held.dirty = false;
+                by_arena
+                    .entry(held.copy)
+                    .or_default()
+                    .push((page, held.offset));
+            }
+        }
+        if by_arena.is_empty() {
+            return;
+        }
+        let Some(host) = host() else {
+            return;
+        };
+        let raw = &list.list;
+        for (copy_idx, mut uploads) in by_arena {
+            let CopySlot::Arena(arena_buf) = &self.copies[copy_idx] else {
+                continue;
+            };
+            uploads.sort_unstable_by_key(|&(_, off)| off);
+            let total_bytes = uploads.len() as u64 * PAGE;
+            let Some((upload_buf, upload_ptr)) = list.upload(host, total_bytes) else {
+                // Re-mark dirty so a subsequent list retries.
+                for (page, _) in uploads {
+                    if let Some(h) = self.pages.get_mut(&page) {
+                        h.dirty = true;
+                    }
+                }
+                continue;
+            };
+            // First use of this arena in `list`: buffer starts in COMMON and
+            // implicitly promotes to COPY_DEST. Subsequent uses in the same
+            // list are already in UNORDERED_ACCESS and need an explicit barrier.
+            let arena_key = usize::MAX - 0x1_0000 - copy_idx;
+            if !list.first_use(arena_key) {
+                let b = transition_barrier(
+                    arena_buf,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                );
+                // SAFETY: open list, live arena buffer.
+                unsafe { raw.ResourceBarrier(&[b]) };
+            }
+            for (i, (page, arena_off)) in uploads.iter().enumerate() {
+                let src_off = i as u64 * PAGE;
+                // SAFETY: `upload_ptr` spans `total_bytes`.
+                let dst = unsafe { upload_ptr.add(src_off as usize) };
+                list.defer_fill(dst, (*page * PAGE) as *const u8, PAGE as usize);
+                // SAFETY: open list, valid offsets inside upload and arena buffers.
+                unsafe {
+                    raw.CopyBufferRegion(arena_buf, *arena_off, &upload_buf, src_off, PAGE);
+                }
+            }
+            let b = transition_barrier(
+                arena_buf,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            );
+            // SAFETY: open list, live arena buffer.
+            unsafe { raw.ResourceBarrier(&[b]) };
+            list.keep(arena_buf);
+            self.report_uploads += uploads.len() as u64;
+        }
+    }
+
+    fn maybe_report(&mut self) {
+        if self.last_report.elapsed().as_secs_f64() < 10.0 {
+            return;
+        }
+        tracing::info!(
+            arenas = self.arenas,
+            arena_pages = self.pages.len(),
+            arena_mb = (self.pages.len() as u64 * PAGE) >> 20,
+            fault_pages = self.fault_held,
+            copies = self.copies.len(),
+            faults = self.report_faults,
+            uploads = self.report_uploads,
+            evicts = self.report_evicts,
+            small_backs = self.report_backs,
+            "title memory by address: arena status"
+        );
+        self.report_faults = 0;
+        self.report_uploads = 0;
+        self.report_evicts = 0;
+        self.report_backs = 0;
+        self.last_report = std::time::Instant::now();
     }
 }
 
-/// Before a draw whose shader reads title memory by address: what its
-/// root arguments name gets its copies (`addresses`: its root views;
-/// `constants`: its root constants, see the module), every numbered copy
-/// has its view in `heap`'s run and is brought up to date when `list` is
-/// submitted (and, with `writes`, copied back after). None if the host
-/// cannot hold it; the draw is then dropped.
+/// Checks if `[address, address + 8)` holds a packed ("dehydrated") BLAS header
+/// (version 6 with marks `0x8100`) and returns `(unpacked_bytes, header)`.
+fn packed_at(address: u64) -> Option<(u64, u64)> {
+    if address & 0xFF != 0 || !crate::texture::committed(address as *const u8, 8) {
+        return None;
+    }
+    let mut bytes = [0u8; 8];
+    crate::host::copy_mapped(bytes.as_mut_ptr(), address as *const u8, 8, false);
+    let header = u64::from_le_bytes(bytes);
+    let (version, nodes) = (header as u32, header >> 32);
+    let marks = version >> 16;
+    let len = (nodes.saturating_add(1)).saturating_mul(64);
+    (version & 0xFFFF == 6 && marks & 0x8100 == 0x8100 && nodes > 0 && len <= PACKED_MAX)
+        .then_some((len, header))
+}
+
+fn transition_barrier(
+    resource: &ID3D12Resource,
+    before: D3D12_RESOURCE_STATES,
+    after: D3D12_RESOURCE_STATES,
+) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                // SAFETY: borrowed pointer, not ref-counted; caller keeps resource alive.
+                pResource: unsafe { std::mem::transmute_copy(resource) },
+                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                StateBefore: before,
+                StateAfter: after,
+            }),
+        },
+    }
+}
+
+/// Before a draw or dispatch whose shader accesses title memory by raw 40-bit
+/// address: prepares directory entries, VRAM arenas, descriptor slots, and
+/// bounded writeback for small builder UAV buffers.
 pub(crate) fn ready(
     list: &HostList,
     heap: &HostHeap,
     addresses: &[u64],
+    written: &[u64],
     constants: &[u32],
     writes: bool,
 ) -> Option<Ready> {
@@ -264,25 +644,86 @@ pub(crate) fn ready(
         m.frame = frame;
         m.refused.clear();
         m.take_faults();
+        m.maybe_report();
+    }
+    if writes {
+        while m.free.len() < SPARE_PAGES && m.alloc_arena() {}
     }
     let numbered = m.copies.len();
-    for &address in addresses {
-        m.name(address);
-    }
-    // A title address in two constants (low dword, then bits 32 to 39), or
-    // in one in 256-byte units. A constant that only looks like one names
-    // memory nothing reads; one that is not the title's memory is refused.
+    let named = |kind: usize, at: u64| {
+        list.first_use(usize::MAX - (kind << 26) - (at / PAGE) as usize)
+    };
+
+    // 1. Root constants that look like 40-bit title addresses (or 256-byte shifted
+    //    addresses for the builder).
     for (i, &c) in constants.iter().enumerate() {
         if let Some(&high) = constants.get(i + 1)
-            && (1..=0xFF).contains(&high)
+            && (1..=0x1F).contains(&high)
             && c >= 0x1_0000
         {
-            m.name(u64::from(c) | u64::from(high) << 32);
+            let at = u64::from(c) | (u64::from(high) << 32);
+            if named(1, at) {
+                m.map_range(at, PAGE, false);
+            }
         }
-        if c >= 0x0100_0000 {
-            m.name(u64::from(c) << 8);
+        if writes && (0x0100_0000..0x2000_0000).contains(&c) {
+            let at = u64::from(c) << 8;
+            if named(1, at) {
+                m.map_range(at, PAGE, false);
+            }
         }
     }
+
+    // 2. Root views: handle packed BLAS rehydration, builder written targets,
+    //    and bounded writeback for small (`<= 256 KiB`) title buffers.
+    for &at in addresses.iter().filter(|&&a| a >= 1 << 32) {
+        let is_written = writes && written.contains(&at);
+        if is_written
+            && let Some((buf_start, buf_len)) = crate::shadow::in_buffer(at, 1)
+            && buf_len <= BACK_MAX
+            && list.first_use(usize::MAX - (5 << 33) - ((buf_start >> 2) & 0x7FFF_FFFF) as usize)
+            && let Some(shadow) = crate::shadow::find(buf_start, buf_len)
+        {
+            shadow.refresh(list, buf_start, buf_len);
+            shadow.gpu_writes(list, buf_start, buf_len);
+            m.report_backs += 1;
+        }
+        if writes
+            && crate::shadow::in_buffer(at, 1).is_none()
+            && let Some((len, header)) = packed_at(at)
+        {
+            let force = match m.packed.get_mut(&at) {
+                Some(known) if known.header == header && known.frame + 8 >= frame => {
+                    known.frame = frame;
+                    false
+                }
+                _ => {
+                    m.packed.insert(at, PackedStruct { frame, header });
+                    true
+                }
+            };
+            m.map_range(at, len, force);
+            continue;
+        }
+        if !named(2, at) {
+            continue;
+        }
+        let span = if crate::shadow::in_buffer(at, 1).is_some() {
+            PAGE
+        } else if is_written {
+            BUILT_SPAN
+        } else if writes {
+            VIEW_SPAN
+        } else {
+            PAGE
+        };
+        m.map_range(at, span, false);
+    }
+
+    // 3. Flush dirty arena pages to VRAM on `list` before the dispatch runs.
+    m.flush_dirty_arenas(list);
+
+    // 4. Populate raw UAV descriptors for all numbered copies in `heap`'s run.
     let key = std::ptr::from_ref(heap) as usize;
     let requested = u32::try_from(m.copies.len()).ok()?;
     let (base, slots, count, made) = plan_run(
@@ -305,26 +746,28 @@ pub(crate) fn ready(
             )
         });
     }
-    for (n, shadow) in m.copies[..count as usize].iter().enumerate().skip(made as usize) {
-        let (_, len) = shadow.span();
-        heap.raw_uav_at(base + 1 + n as u32, &shadow.buffer, 0, len);
+    for (n, copy) in m.copies[..count as usize].iter().enumerate().skip(made as usize) {
+        heap.raw_uav_at(base + 1 + n as u32, copy.resource(), 0, copy.byte_len());
     }
     m.heaps.insert(key, (base, slots, made.max(count)));
-    // Once per list, and for copies numbered since: the builder alone
-    // dispatches hundreds of times a frame.
-    // shortcut: a copy another list numbers meanwhile is brought up to date
-    // by that list's submission, which may run after this one's.
+
+    // 5. Refresh title-buffer shadow copies once per list (NEVER call
+    //    `gpu_writes` globally — only bounded `<= 256 KiB` builder UAVs above).
     const READ: usize = usize::MAX - 0x6d;
-    const WRITE: usize = usize::MAX - 0x6e;
     let first_read = list.first_use(READ);
-    let first_write = writes && list.first_use(WRITE);
-    for (n, shadow) in m.copies[..count as usize].iter().enumerate() {
-        let (start, len) = shadow.span();
-        if first_read || n >= numbered {
-            shadow.refresh(list, start, len);
-        }
-        if writes && (first_write || n >= numbered) {
-            shadow.gpu_writes(list, start, len);
+    for (n, copy) in m.copies[..count as usize].iter().enumerate() {
+        match copy {
+            CopySlot::Shadow(shadow) => {
+                if first_read || n >= numbered {
+                    let (start, len) = shadow.span();
+                    shadow.refresh(list, start, len);
+                }
+            }
+            CopySlot::Arena(res) => {
+                if first_read || n >= numbered {
+                    list.keep(res);
+                }
+            }
         }
     }
     if first_read {
@@ -340,12 +783,7 @@ pub(crate) fn ready(
 }
 
 /// Forgets the run of title-memory views kept for host view heap `heap`
-/// (`Memory::heaps`, by address), when the title releases its heap. A heap
-/// made later at the same address found the old run: its null view and the
-/// copies' views were never written there, and the run's first slot could
-/// lie among the new heap's title slots or past its end, so shaders reading
-/// through raw addresses indexed views that were not theirs. (Fork pull
-/// request #589, AscilCH.)
+/// when the title releases its heap.
 pub(crate) fn forget_heap(heap: &HostHeap) {
     let key = std::ptr::from_ref(heap) as usize;
     if let Some(m) = MEMORY.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
@@ -357,7 +795,11 @@ pub(crate) fn forget_heap(heap: &HostHeap) {
 /// address `key` (tests).
 #[cfg(test)]
 pub(crate) fn has_run(key: usize) -> bool {
-    MEMORY.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|m| m.heaps.contains_key(&key))
+    MEMORY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|m| m.heaps.contains_key(&key))
 }
 
 /// Reserves or grows the raw-memory descriptor run geometrically so older
@@ -385,7 +827,11 @@ fn plan_run(
         });
         if let Some((new_base, new_slots)) = grown {
             if slots > 0 {
-                tracing::info!(previous = slots, slots = new_slots, "grew raw memory descriptor run");
+                tracing::info!(
+                    previous = slots,
+                    slots = new_slots,
+                    "grew raw memory descriptor run"
+                );
             }
             (base, slots, made) = (new_base, new_slots, 0);
         }
@@ -414,10 +860,8 @@ mod tests {
         assert_eq!(r1, (10, 1024, 50, 0));
         let r2 = plan_run(Some((10, 1024, 50)), 1023, cap, &mut alloc).unwrap();
         assert_eq!(r2, (10, 1024, 1023, 50));
-        // Copy 1024 triggers a fresh 2048-slot reservation while keeping earlier runs intact.
         let r3 = plan_run(Some((10, 1024, 1023)), 1024, cap, &mut alloc).unwrap();
         assert_eq!(r3, (10 + 1024, 2048, 1024, 0));
-        // If growth cannot reserve, caller clamps count to the previous run's slots - 1.
         let r4 = plan_run(Some((10, 1024, 1023)), 1500, cap, |_| None).unwrap();
         assert_eq!(r4, (10, 1024, 1023, 1023));
     }
