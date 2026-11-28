@@ -73,8 +73,15 @@ enum NodeAt {
     Buffer { handle: V, byte: V },
     /// In title memory: the raw view of the host copy holding the node's
     /// first 64 bytes and the node's byte in it ([`Lower::bvh_memory`]),
-    /// and the node's address, for the second half of a 128-byte node.
-    Memory { handle: V, byte: V, low: V, high: V },
+    /// the node's address for the second half of a 128-byte node, and
+    /// whether the page has a host copy (`mapped`).
+    Memory {
+        handle: V,
+        byte: V,
+        low: V,
+        high: V,
+        mapped: V,
+    },
 }
 
 /// The ray operands, as floats.
@@ -206,12 +213,13 @@ impl<'a> Lower<'a> {
                 // One look for the node's copy, before the branches: a
                 // node is 64 bytes on 64, so its first half lies in one
                 // 64 KiB page whatever its kind.
-                let (handle, byte) = self.bvh_memory(low, high, guard);
+                let (handle, byte, mapped) = self.bvh_memory(low, high, guard);
                 NodeAt::Memory {
                     handle,
                     byte,
                     low,
                     high,
+                    mapped,
                 }
             }
         };
@@ -265,10 +273,10 @@ impl<'a> Lower<'a> {
     }
 
     /// Title memory at `low`/`high` for a node's bytes: the raw view of the
-    /// host copy holding the address and the byte in that view
-    /// ([`Lower::memory`]: a page the host has no copy of reads zeros and
-    /// is left for the host to fetch, for lanes that run).
-    fn bvh_memory(&mut self, low: V, high: V, guard: Option<V>) -> (V, V) {
+    /// host copy holding the address, the byte in that view, and whether the
+    /// page is mapped ([`Lower::memory`]: a page the host has no copy of reads
+    /// zeros and is left for the host to fetch, for lanes that run).
+    fn bvh_memory(&mut self, low: V, high: V, guard: Option<V>) -> (V, V, V) {
         #[cfg(test)]
         if let Some((slot, base)) = TEST_MEMORY.get() {
             // The buffer at heap slot `slot` holds the bytes from title
@@ -285,35 +293,111 @@ impl<'a> Lower<'a> {
             let inside = self.s.m.bin(c, Bin::And, in_low, in_high);
             let outside = self.s.m.i32(0xffff_ff00);
             let at = self.s.m.select(c, inside, at, outside);
-            return (handle, at);
+            return (handle, at, inside);
         }
         self.memory(low, high, guard)
     }
 
-    /// `count` dwords of the node from its byte `base` + `offset` (`base`
-    /// computed, `offset` fixed; none of the node's bytes past 127), read
-    /// four at a time.
+    /// Reads the 12 dwords of the second 64 bytes of a 128-byte box node,
+    /// reusing the first half's directory lookup whenever the node stays
+    /// inside the same 64 KiB page (`(low & 0xFFFF) <= 0xFF80`, 1023 of 1024
+    /// nodes). Only a node straddling a 64 KiB page boundary takes the slow
+    /// directory lookup branch.
+    fn bvh_second_words(&mut self, at: NodeAt) -> (Vec<V>, Option<V>) {
+        match at {
+            NodeAt::Buffer { handle, byte } => {
+                let size = self.s.m.i32(64);
+                let byte = self.s.m.bin(self.cur, Bin::Add, byte, size);
+                (
+                    self.bvh_node_words(NodeAt::Buffer { handle, byte }, None, 0, 12),
+                    None,
+                )
+            }
+            NodeAt::Memory {
+                handle,
+                byte,
+                low,
+                high,
+                mapped,
+            } => {
+                let head = self.cur;
+                let (in_page, last_whole, size) = (
+                    self.s.m.i32(0xFFFF),
+                    self.s.m.i32(0xFF80),
+                    self.s.m.i32(64),
+                );
+                let within = self.s.m.bin(head, Bin::And, low, in_page);
+                let leaves = self.s.m.cmp(head, pred::IUGT, within, last_whole);
+                let (far, near, join) = (
+                    self.s.m.new_block(),
+                    self.s.m.new_block(),
+                    self.s.m.new_block(),
+                );
+                self.s.m.terminate(head, Term::CondBr(leaves, far, near));
+
+                // Fast path: same 64 KiB page — reuse handle and mapped flag.
+                self.cur = near;
+                let near_byte = self.s.m.bin(near, Bin::Add, byte, size);
+                let near_at = NodeAt::Memory {
+                    handle,
+                    byte: near_byte,
+                    low,
+                    high,
+                    mapped,
+                };
+                let near_words = self.bvh_node_words(near_at, None, 0, 12);
+                let near_end = self.cur;
+                self.s.m.terminate(near_end, Term::Br(join));
+
+                // Slow path: crosses 64 KiB boundary — look up the next page.
+                self.cur = far;
+                let (far_low, far_high) = self.address_plus(low, high, 64);
+                let (far_handle, far_byte, far_mapped) = self.bvh_memory(far_low, far_high, None);
+                let far_at = NodeAt::Memory {
+                    handle: far_handle,
+                    byte: far_byte,
+                    low: far_low,
+                    high: far_high,
+                    mapped: far_mapped,
+                };
+                let far_words = self.bvh_node_words(far_at, None, 0, 12);
+                let far_end = self.cur;
+                self.s.m.terminate(far_end, Term::Br(join));
+
+                self.cur = join;
+                let i32t = self.s.t.i32;
+                let words = near_words
+                    .iter()
+                    .zip(&far_words)
+                    .map(|(&n, &f)| {
+                        let phi = self.s.m.phi(join, i32t);
+                        self.s.m.set_phi(phi, vec![(n, near_end), (f, far_end)]);
+                        phi
+                    })
+                    .collect();
+                let i1t = self.s.m.type_of(mapped);
+                let there = self.s.m.phi(join, i1t);
+                self.s
+                    .m
+                    .set_phi(there, vec![(mapped, near_end), (far_mapped, far_end)]);
+                (words, Some(there))
+            }
+        }
+    }
+
+    /// `count` dwords of 64 bytes of a node from their byte `base` + `offset`
+    /// (`base` computed, `offset` fixed), read four at a time.
     fn bvh_node_words(&mut self, at: NodeAt, base: Option<V>, offset: u32, count: u32) -> Vec<V> {
-        let c = self.cur;
         let (undef, align) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
-        // The second half of a 128-byte node may lie in the next 64 KiB
-        // page, which may be in another copy: its own look, made once.
-        let mut second = None;
+        let (handle, start_byte) = match at {
+            NodeAt::Buffer { handle, byte } | NodeAt::Memory { handle, byte, .. } => (handle, byte),
+        };
         let mut out = Vec::with_capacity(count as usize);
         for start in (0..count).step_by(4) {
             let n = (count - start).min(4);
             let node_byte = offset + 4 * start;
-            let (handle, mut byte) = match at {
-                NodeAt::Buffer { handle, byte } => (handle, byte),
-                NodeAt::Memory { handle, byte, .. } if node_byte < 64 => (handle, byte),
-                NodeAt::Memory { low, high, .. } => *second.get_or_insert_with(|| {
-                    let (low, high) = self.address_plus(low, high, 64);
-                    // Every lane in this block runs the instruction.
-                    let (handle, byte) = self.bvh_memory(low, high, None);
-                    let k64 = self.s.m.i32(64);
-                    (handle, self.s.m.bin(c, Bin::Sub, byte, k64))
-                }),
-            };
+            let mut byte = start_byte;
+            let c = self.cur;
             if let Some(b) = base {
                 byte = self.s.m.bin(c, Bin::Add, byte, b);
             }
@@ -368,12 +452,16 @@ impl<'a> Lower<'a> {
         self.s
             .m
             .terminate(head, Term::CondBr(wide, wide_block, half_block));
-        // 32-bit floats: 24 dwords from byte 16.
+        // 32-bit floats: 12 dwords in the first 64 bytes + 12 dwords in the
+        // second 64 bytes (reusing the first half's page lookup when possible).
         self.cur = wide_block;
         let k16 = self.s.m.i32(16);
-        let words = self.bvh_node_words(at, None, 16, 24);
+        let mut words = self.bvh_node_words(at, None, 16, 12);
+        let (second, second_there) = self.bvh_second_words(at);
+        words.extend(second);
         let floats: Vec<V> = words.iter().map(|&w| self.as_float(w)).collect();
-        self.s.m.terminate(wide_block, Term::Br(join));
+        let wide_end = self.cur;
+        self.s.m.terminate(wide_end, Term::Br(join));
         // 16-bit floats: 24 halves in 12 dwords from byte 16, the low half
         // of a dword first.
         self.cur = half_block;
@@ -397,12 +485,26 @@ impl<'a> Lower<'a> {
         }
         self.s.m.terminate(half_block, Term::Br(join));
         self.cur = join;
+        // Unmapped pages read zeros (which look like a valid box + child 0):
+        // mask out hits unless the backing page(s) are mapped.
+        let there = match (at, second_there) {
+            (NodeAt::Memory { mapped: first, .. }, Some(last)) => {
+                let i1t = self.s.m.type_of(first);
+                let mapped = self.s.m.phi(join, i1t);
+                self.s
+                    .m
+                    .set_phi(mapped, vec![(last, wide_end), (first, half_block)]);
+                let both = self.s.m.bin(join, Bin::And, first, mapped);
+                Some([first, first, both, both])
+            }
+            _ => None,
+        };
         let mut coords = Vec::with_capacity(24);
         for n in 0..24 {
             let phi = self.s.m.phi(join, f32t);
             self.s
                 .m
-                .set_phi(phi, vec![(floats[n], wide_block), (halves[n], half_block)]);
+                .set_phi(phi, vec![(floats[n], wide_end), (halves[n], half_block)]);
             coords.push(phi);
         }
         // The inverse direction held finite ([`bvh::boxes`]).
@@ -446,6 +548,10 @@ impl<'a> Lower<'a> {
             let on = self.s.m.bin(c, Bin::Xor, off, on);
             let hit = self.s.m.bin(c, Bin::And, through, before);
             let hit = self.s.m.bin(c, Bin::And, hit, on);
+            let hit = match there {
+                Some(there) => self.s.m.bin(c, Bin::And, hit, there[n]),
+                None => hit,
+            };
             ids[n] = self.s.m.select(c, hit, children[n], none);
             distances[n] = self.s.m.select(c, hit, enter, infinity);
         }

@@ -23,3 +23,21 @@ Continuous autonomous rendering engineering log for NVIctory on NVIDIA GeForce R
   - Live 4K benchmark (`iter1_rt_arena2`, 117 world frames): **5.744 avg FPS** (`5.823 wall FPS`, `mean 174.1 ms`, `p50 171.5 ms`, `p95 211.4 ms`, `4,973.6 draws/frame`, `0 dropped_draws`, `0 refused_tables`, `0.0 pipelines_made`, `2,963 MB min_free_mb`).
   - Arena steady state: 30 VRAM arenas (1,873 MB), **0 faults/frame**, 0 evicts, 59 small readbacks.
   - Visual: Full indirect sunset bounce lighting restored on concrete walls, shadows, and indoor character surfaces (previously pitch black).
+
+---
+
+## Iteration #2 — Ray-Walker 128-Byte Box Lookup Caching & Unmapped-Page Hit Guard
+
+- **Target:** Eliminate redundant per-node directory lookups on every 128-byte BVH box node step and prevent spurious ray hits on unmapped 64 KiB pages that read back all zeros.
+- **Root Causes:**
+  1. `bvh_node_words()` in `crates/victory-shader/src/emit/intersect.rs` performed a second full directory load, fault-buffer check, and non-uniform descriptor heap index for bytes `64..127` of every 128-byte 32-bit float box node (`kind == 5`), even though 1,023 of 1,024 64-byte-aligned nodes remain inside the exact same 64 KiB page (`(low & 0xFFFF) <= 0xFF80`).
+  2. When a 64 KiB page had no host copy yet (`copy == 0`), `rawBufferLoad` on the null view returned zeros (`[0, 0, 0, 0]`), which is a valid non-NaN AABB around the origin with child `0`, causing spurious traversal hits on unmapped pages.
+- **Architectural Fix:**
+  1. Return the `mapped` (`copy != 0`) predicate from `Lower::memory()` in `crates/victory-shader/src/emit/lower.rs` (keeping `lower.rs` well under the 512 KiB file size cap).
+  2. Add `bvh_second_words()` in `crates/victory-shader/src/emit/intersect.rs`: fast-path `(low & 0xFFFF) <= 0xFF80` reuses the first half's `(handle, byte + 64, mapped)` with zero extra directory/fault/descriptor work; slow-path handles the 1-in-1,024 page-straddling node and merges via PHI nodes.
+  3. Mask box hit predicates by `mapped` for both halves of a 128-byte box node so unmapped pages cleanly miss without changing sorted hit-order semantics.
+- **Verification:**
+  - `cargo xtask policy`: 215 files OK
+  - `cargo clippy --workspace --all-targets -- -D warnings`: 0 warnings
+  - `cargo test -p victory-shader --lib --locked emit::intersect_tests`: 7/7 hardware RTX tests PASS (bit-for-bit match against reference)
+  - `cargo test -p victory-shader --lib --locked emit::wave64_tests`: 14/14 PASS
