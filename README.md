@@ -107,7 +107,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\run.ps1 -AutoTune -Output 192
 You can also double-click `target\perf\victory.exe` directly to open the classic native Win32 **NVIctory Launcher** — pick your title executable, configure resolution and RTX switches, run **RTX Self-Test**, or export a sanitized bug report:
 
 <!-- Attach your screenshot of the launcher at docs/img/launcher.png -->
-![NVIctory Classic Windows Launcher](docs/img/launcher.png)
+<img width="546" height="383" alt="image" src="https://github.com/user-attachments/assets/1cfaa1f0-c95d-4434-95ab-7004c4f137ad" />
 
 ---
 
