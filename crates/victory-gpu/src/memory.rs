@@ -43,13 +43,13 @@ const PAGE: u64 = 1 << 16;
 const ARENA: u64 = 64 << 20;
 /// Maximum arena pages held in total (2 GiB cap so RT arenas do not starve textures).
 const MOST_PAGES: usize = (2usize << 30) / PAGE as usize;
-/// Maximum arena pages held purely from shader faults (512 MiB).
-const FAULT_MB: usize = 512;
+/// Maximum arena pages held purely from shader faults (768 MiB).
+const FAULT_MB: usize = 768;
 const FAULT_PAGES: usize = (FAULT_MB << 20) / PAGE as usize;
 /// Minimum age in frames before a fault-held arena page can be evicted.
-const FAULT_YOUNG: u64 = 128;
-/// Maximum fault pages materialized per frame.
-const FAULTS_PER_FRAME: usize = 128;
+const FAULT_YOUNG: u64 = 32;
+/// Maximum fault pages materialized per frame (128 MiB so cutscene cuts resolve in 1 frame).
+const FAULTS_PER_FRAME: usize = 2048;
 /// Largest title buffer whose builder UAV writes are copied back to title RAM.
 const BACK_MAX: u64 = 256 << 10;
 /// Largest packed ("dehydrated") BVH structure recognized by header.
@@ -135,6 +135,8 @@ struct Memory {
     heaps: HashMap<usize, (u32, u32, u32)>,
     /// Last frame faults were drained.
     frame: u64,
+    /// Fault pages materialized in the current frame (bounded by `FAULTS_PER_FRAME`).
+    frame_faults_made: usize,
     /// Pages refused this frame (not committed title memory).
     refused: HashSet<u64>,
     /// Number of arenas allocated.
@@ -209,6 +211,7 @@ impl Memory {
             packed: HashMap::new(),
             heaps: HashMap::new(),
             frame: u64::MAX,
+            frame_faults_made: 0,
             refused: HashSet::new(),
             arenas: 0,
             last_report: std::time::Instant::now(),
@@ -243,7 +246,11 @@ impl Memory {
     /// to `self.free`. Reclaims aged fault pages first when GPU VRAM is above 92%.
     fn alloc_arena(&mut self) -> bool {
         if self.pages.len() + self.free.len() >= MOST_PAGES {
-            return false;
+            let mut reclaimed = 0usize;
+            while reclaimed < 256 && self.evict_fault_page() {
+                reclaimed += 1;
+            }
+            return reclaimed > 0;
         }
         let Some(host) = host() else {
             return false;
@@ -474,8 +481,13 @@ impl Memory {
         }
     }
 
-    /// Drains shader fault notes once per frame (bounded to `FAULTS_PER_FRAME`).
+    /// Drains shader fault notes (bounded to `FAULTS_PER_FRAME` per frame).
+    /// Pre-maps the aligned 256 KiB (4-page) block around each faulted page so
+    /// contiguous BVH/BLAS and geometry buffers resolve in 1 frame instead of 4.
     fn take_faults(&mut self) {
+        if self.frame_faults_made >= FAULTS_PER_FRAME {
+            return;
+        }
         let mut raw = Vec::new();
         for i in 1..MEMORY_FAULTS as usize {
             // SAFETY: inside fault buffer mapping.
@@ -492,17 +504,25 @@ impl Memory {
         raw.sort_unstable();
         raw.dedup();
         self.report_faults += raw.len() as u64;
-        let mut made = 0usize;
         for page in raw {
-            if made >= FAULTS_PER_FRAME {
+            if self.frame_faults_made >= FAULTS_PER_FRAME {
                 break;
             }
-            if page < 0x1_0000 || self.dir_copy(page) != 0 {
+            if page < 0x1_0000 {
                 continue;
             }
-            if self.map_page(page, true) {
-                made += 1;
-                self.check_writes(page, page + 1, true);
+            let block = page & !1;
+            for p in block..block + 2 {
+                if self.frame_faults_made >= FAULTS_PER_FRAME {
+                    break;
+                }
+                if p >= u64::from(MEMORY_PAGES) - 1 || self.dir_copy(p) != 0 {
+                    continue;
+                }
+                if self.map_page(p, true) {
+                    self.frame_faults_made += 1;
+                    self.check_writes(p, p + 1, true);
+                }
             }
         }
     }
@@ -656,9 +676,13 @@ pub(crate) fn ready(
     let frame = crate::frame::current();
     if m.frame != frame {
         m.frame = frame;
+        m.frame_faults_made = 0;
         m.refused.clear();
-        m.take_faults();
         m.maybe_report();
+    }
+    const FAULT_DRAIN: usize = usize::MAX - 0x6e;
+    if list.first_use(FAULT_DRAIN) {
+        m.take_faults();
     }
     if writes {
         while m.free.len() < SPARE_PAGES && m.alloc_arena() {}
