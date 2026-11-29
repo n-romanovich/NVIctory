@@ -4,7 +4,7 @@
 
 **NVIctory** is a native Windows x64 and Direct3D 12 GDK compatibility layer engineered specifically for **NVIDIA GeForce RTX** graphics cards (Blackwell, Ada Lovelace, Ampere, and Turing). Forked from [Marvisak/VIctory](https://github.com/Marvisak/VIctory), it runs user-supplied Xbox Series X|S titles directly on the host x86-64 processor while translating `XGameRuntime` services, `d3d12_xs` command lists, virtual memory remappings, and RDNA2 Wave64 shaders into validated Shader Model 6.6+ DXIL for NVIDIA Wave32 hardware.
 
-NVIctory prioritizes **full-fidelity native rendering on NVIDIA RTX**: every lighting, shadow, and post-processing pass runs cleanly at native 4K Series X resolution without black shadow bands, dropped compute pipelines, or disabled rendering stages.
+NVIctory's headline achievement is a **near-ideal, full-fidelity Xbox Series X gameplay render on NVIDIA RTX** — every RTGI, lighting, shadow, skin-bake, and post-processing pass runs natively at full Series X 4K resolution with **zero dropped draws**, **zero black walls or shadow bands**, **zero low-poly mannequins**, and **zero disabled rendering stages**.
 
 > [!IMPORTANT]
 > This repository contains no game files, proprietary code, encryption keys, or assets. You must supply your own legally obtained copy of the title outside the repository. NVIctory is an independent open-source project and is not affiliated with or endorsed by any game developer, publisher, or NVIDIA. See [docs/asset-policy.md](docs/asset-policy.md).
@@ -15,10 +15,14 @@ NVIctory prioritizes **full-fidelity native rendering on NVIDIA RTX**: every lig
 
 Console titles target AMD RDNA2 hardware with native 64-lane wavefronts (Wave64), unified CPU/GPU memory, and shader-visible descriptor heaps larger than one million entries. Running those workloads on NVIDIA RTX hardware exposes four structural mismatches that NVIctory solves directly in the shader compiler and D3D12 runtime:
 
+- **Near-ideal RTGI, Skin & Cutscene Rendering (`memory.rs`, `draw.rs`, `dstorage.rs`, `kernel.rs`):**
+  - **Full RTGI indirect lighting:** Per-list BVH/RTGI fault draining (`FAULT_DRAIN`), 2,048 fault pages/frame (`128 MiB/frame`) with 128 KiB prefetch, and 64 MiB VRAM arena reclamation (`95%` VRAM threshold) eliminate pitch-black interior walls and shadow silhouettes.
+  - **Clean character skin & faces:** `VICTORY_BAKE_SOURCES=full` (`128 MiB/draw`) combined with `same_placed_texture_kind` SRV preservation across LOD upgrades eliminates black/red LOD face flashes and BC7 block artifacts.
+  - **Zero low-poly mannequins or missing interior geometry:** Overlapped DirectStorage I/O (`FILE_FLAG_OVERLAPPED`), BCPack concurrency limits, and monotonic `frame_clock` timeline pacing ensure high-LOD characters, outfits, roofs, and interior walls load cleanly from the very first frame.
 - **Zero horizontal black shadow bars on RTX (`VICTORY_THREAD_TICKET`):** NVIDIA hardware tiles 2D compute threadgroups (such as 32x2) in 16x2 warp blocks rather than linear flat IDs. Standard Wave64-to-Wave32 lowering assigns both warps in a 32x2 group to the same base offset, leaving half of every shadow and volumetric tile unwritten. NVIctory allocates console thread indices through a group-shared LDS ticket counter and `wavePrefixOp` lane rank, verified directly on RTX hardware (`64/64` unique threads written vs `32/64` legacy).
 - **Zero refused compute PSOs:** Structured `lds_meetings` entry/exit barriers, intra-block `split_lds` barrier elision, acyclic widening (`widen_acyclic`), group-wide branch reduction, and unconditional UAV fences on `s_barrier` keep every translated compute shader valid on NVIDIA drivers without breaking Wave64 LDS semantics.
 - **NVIDIA 1,000,000 descriptor heap fit:** Enforces NVIDIA's Tier 3 view-heap cap (`view_heap_limit`) with safe null clamping, immediate dynamic slot recycling, and patched CPU descriptor store hooks (Renderer Port 2), sustaining 4,900+ draws/frame with zero refused descriptor tables.
-- **Host memory and CPU throughput:** Combines 2 MiB `xmem` section mapping, 256-shard 16 MiB remap locks with `REMAP_EPOCH` tracking, branch-skipping AVX2 shadow buffer merging, parallel deferred command-list fills, dedicated D3D12 copy queues (`VICTORY_QUEUE2=3`), and a ThinLTO `perf` build profile (`-C target-cpu=x86-64-v3`).
+- **Host memory, texture & CPU throughput:** Combines 2 MiB `xmem` section mapping, 256-shard 16 MiB remap locks with `REMAP_EPOCH` tracking, branch-skipping AVX2 shadow buffer merging, AVX2 in-place copies down to 32 bytes, a `512 MiB` texture staging pool (`SPARE_MOST`), parallel `Step::Texture` batching (`texture_host_only`), dedicated D3D12 copy queues (`VICTORY_QUEUE2=3`), and a ThinLTO `perf` build profile (`-C target-cpu=x86-64-v3`).
 
 ---
 
