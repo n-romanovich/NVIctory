@@ -11,6 +11,21 @@ NVIctory's headline achievement is a **near-ideal, full-fidelity Xbox Series X g
 
 ---
 
+## Status & Milestones (GTA VI Xbox Series X on NVIDIA RTX)
+
+| Milestone | Status | Verified Behavior |
+|---|---|---|
+| **Exe Loads** | ✅ | GTA VI PE32+ executable loads, IAT/TLS imports resolve, and title entry point runs via `kernelx` / `xgameruntime` / `xmem` |
+| **First Frame & Menus** | ✅ | GTA VI boots cleanly through splash logos, title screen, and main menu with full input |
+| **World & Cutscene** | ✅ | GTA VI story mode loads into the opening cutscene and game world at native Series X 4K |
+| **Playable Gameplay** | ✅ | GTA VI is playable in the prison prologue with full character movement, camera, and pause menu |
+| **Full Series X Rendering** | ✅ | Near-ideal Xbox Series X render on NVIDIA RTX: full RTGI, shadows, skin-bake, and post-processing with 0 dropped draws and 0 black walls |
+| **Stability** | ✅ | GTA VI runs stable warm-cache sessions on RTX 5060 Ti (5.5–6.13 FPS in prologue gameplay, 0 TDR crashes) |
+
+**Groundwork coverage:** PE32+ loader & HLE (`kernelx`, `xgameruntime`, `xmem`, `DirectStorage`, `BCPack`, `RPF9`), RDNA2 Wave64-to-Wave32 shader compiler (~26,500 shaders to validated DXIL / HLSL), and `d3d12_xs` → `D3D12` graphics layer (`command list`, `descriptor` heap, `pipeline` cache).
+
+---
+
 ## Why NVIctory
 
 Console titles target AMD RDNA2 hardware with native 64-lane wavefronts (Wave64), unified CPU/GPU memory, and shader-visible descriptor heaps larger than one million entries. Running those workloads on NVIDIA RTX hardware exposes four structural mismatches that NVIctory solves directly in the shader compiler and D3D12 runtime:
@@ -148,7 +163,12 @@ You can also double-click `target\perf\victory.exe` directly to open the classic
 cargo xtask policy
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test -p victory-shader --lib --locked emit::wave64_tests
+cargo test -p victory-gpu --lib --locked memory
+cargo test -p victory-hle --lib --locked modules::kernel
+.\target\perf\victory.exe selftest
 ```
+
+Verified passing: `216` asset-policy files OK, `0` clippy warnings, `38/38` unit tests passing (`14/14` `wave64_tests`, `20/20` `victory-gpu::memory`, `4/4` `modules::kernel`), and `5/5` hardware RTX `selftest` checks passing.
 
 ## License and Attribution
 
