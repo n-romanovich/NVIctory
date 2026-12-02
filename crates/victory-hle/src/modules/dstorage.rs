@@ -307,7 +307,96 @@ extern "system" fn status_result(this: Array, index: u32) -> HRESULT {
 /// The title polls this (entry 0, a `Sleep(1)` loop) and never
 /// reads the result itself.
 extern "system" fn is_complete(this: Array, index: u32) -> bool {
-    status_result(this, index) != E_PENDING
+    let done = status_result(this, index) != E_PENDING;
+    if !done {
+        static PENDING_POLLS: AtomicU64 = AtomicU64::new(0);
+        let polls = PENDING_POLLS.fetch_add(1, Ordering::Relaxed) + 1;
+        if polls.is_multiple_of(1_000_000) {
+            log_stall(this, index, polls);
+        }
+    }
+    done
+}
+
+#[cold]
+fn log_stall(array: Array, index: u32, polls: u64) {
+    let Some(scheduler) = scheduler() else {
+        return;
+    };
+    let Ok(lanes) = scheduler.lanes.try_lock() else {
+        tracing::warn!(
+            array = array as usize,
+            index,
+            polls,
+            "dstorage: status poll stall snapshot skipped (scheduler lock busy)"
+        );
+        return;
+    };
+    let mut found = None;
+    for (&id, lane) in &lanes.lanes {
+        if lane
+            .unsubmitted
+            .iter()
+            .any(|c| matches!(c, Command::Status(s) if s.array == array && s.index == index))
+        {
+            found = Some(format!("lane {id} unsubmitted"));
+            break;
+        }
+        if lane
+            .held
+            .iter()
+            .any(|c| matches!(c, Command::Status(s) if s.array == array && s.index == index))
+        {
+            found = Some(format!("lane {id} held"));
+            break;
+        }
+        if let Some((seq, _)) = lane
+            .statuses
+            .iter()
+            .find(|(_, s)| s.array == array && s.index == index)
+        {
+            found = Some(format!("lane {id} statuses(seq={seq})"));
+            break;
+        }
+    }
+    tracing::warn!(
+        array = array as usize,
+        index,
+        polls,
+        location = found.as_deref().unwrap_or("missing (dropped or never enqueued)"),
+        staged_mb = lanes.staged / (1 << 20),
+        bcpack_in_flight = lanes.bcpack_in_flight,
+        active_jobs = lanes.active.len(),
+        "dstorage: status polled {polls} times while still pending"
+    );
+    for (&id, lane) in &lanes.lanes {
+        if lane.entries() == 0 && !lane.closed {
+            continue;
+        }
+        tracing::warn!(
+            lane = id,
+            closed = lane.closed,
+            unsubmitted = lane.unsubmitted.len(),
+            held = lane.held.len(),
+            reads = lane.reads.len(),
+            statuses = lane.statuses.len(),
+            running = lane.running.len(),
+            waiting_first = lane.reads.front().map(|r| r.0),
+            running_first = lane.running.first().copied(),
+            status_first = lane.statuses.front().map(|s| s.0),
+            "dstorage: stall lane state"
+        );
+    }
+    for (&seq, job) in lanes.active.iter().take(5) {
+        tracing::warn!(
+            seq,
+            lane = job.lane,
+            elapsed_ms = job.started.elapsed().as_millis() as u64,
+            size = job.size,
+            options = format_args!("{:#x}", job.options),
+            "dstorage: stall active read"
+        );
+    }
 }
 
 static STATUS_VTABLE: Methods<5> = Methods([
@@ -390,6 +479,15 @@ struct Lanes {
     /// 327, and a status waits for every earlier request of its queue).
     slowest: (u64, u32, u64),
     slow: [u64; 4],
+    /// Currently executing reads keyed by submission sequence, for stall diagnostics.
+    active: BTreeMap<u64, ActiveJob>,
+}
+
+struct ActiveJob {
+    lane: u64,
+    started: std::time::Instant,
+    size: u32,
+    options: u64,
 }
 
 /// A queue's requests in the scheduler.
@@ -459,6 +557,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     held_line: None,
                     slowest: (0, 0, 0),
                     slow: [0; 4],
+                    active: BTreeMap::new(),
                 }),
                 work: Condvar::new(),
                 finished: Condvar::new(),
@@ -670,6 +769,15 @@ impl Lanes {
         let staging = staging_bytes(&request);
         lane.reads.pop_front();
         lane.running.insert(seq);
+        self.active.insert(
+            seq,
+            ActiveJob {
+                lane: id,
+                started: std::time::Instant::now(),
+                size: request.destination_size,
+                options: request.options,
+            },
+        );
         self.staged += staging;
         if request.options & BCPACK != 0 {
             self.bcpack_in_flight += 1;
@@ -688,6 +796,7 @@ impl Lanes {
     }
 
     fn finish(&mut self, job: &Job, result: Result<(), HRESULT>) {
+        self.active.remove(&job.seq);
         self.staged -= job.staging;
         if job.request.options & BCPACK != 0 {
             self.bcpack_in_flight = self.bcpack_in_flight.saturating_sub(1);
@@ -855,8 +964,19 @@ fn staging_bytes(request: &Request) -> u64 {
     }
 }
 
-/// Ends a queue: what was not started is dropped, and this waits for the
-/// reads already running (they write title memory).
+/// Counts pending status entries on `lane` before `close_lane` drops them.
+fn pending_status_count(lane: &Lane) -> usize {
+    let unsubmitted = lane
+        .unsubmitted
+        .iter()
+        .chain(lane.held.iter())
+        .filter(|c| matches!(c, Command::Status(_)))
+        .count();
+    unsubmitted + lane.statuses.len()
+}
+
+/// Ends a queue: what was not started never completes, and this returns once
+/// the reads already running have finished. The title calls this, not `Release`.
 fn close_lane(id: u64) {
     let Some(scheduler) = scheduler() else {
         return;
@@ -866,6 +986,14 @@ fn close_lane(id: u64) {
         return;
     };
     lane.closed = true;
+    let dropped_statuses = pending_status_count(lane);
+    if dropped_statuses > 0 {
+        tracing::warn!(
+            lane = id,
+            dropped_statuses,
+            "dstorage: queue closed with pending status entries"
+        );
+    }
     lane.unsubmitted.clear();
     lane.held.clear();
     lane.reads.clear();
@@ -1744,6 +1872,7 @@ mod tests {
             held_line: None,
             slowest: (0, 0, 0),
             slow: [0; 4],
+            active: BTreeMap::new(),
         }
     }
 
