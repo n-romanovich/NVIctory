@@ -43,6 +43,8 @@ walkdir = "2.5.1"
 tempfile = "3.27.0"
 # Opus decoding for the console's audio decoder (BSD-3-Clause, pure Rust).
 opus-pure = "0.2.4"
+# Lock-free thread-local allocator for release/perf builds.
+mimalloc = { version = "0.1", default-features = false }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
@@ -70,18 +72,15 @@ undocumented_unsafe_blocks = "allow"
 opt-level = 2
 
 [profile.release]
+lto = "fat"
+codegen-units = 1
+opt-level = 3
 debug = "line-tables-only"
 
-# The development build: release code generation plus the `diagnostics`
-# feature (`cargo build --profile diag -p victory --features diagnostics`),
+# The development build: fast release code generation (no Fat LTO) plus the
+# `diagnostics` feature (`cargo build --profile diag -p victory --features diagnostics`),
 # kept in its own folder so it does not evict the plain release build.
 [profile.diag]
 inherits = "release"
-
-# High-throughput performance profile for benchmark verification and release runs.
-[profile.perf]
-inherits = "release"
-lto = "thin"
-codegen-units = 4
-opt-level = 3
-debug = "line-tables-only"
+lto = false
+codegen-units = 16
