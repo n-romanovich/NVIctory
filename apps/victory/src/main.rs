@@ -467,12 +467,15 @@ fn main() -> Result<()> {
     if let Command::Play(options) = &cli.command {
         // (Read before `prepare` clears the `VICTORY_...` variables: the menu's restart sets it.)
         let preload = options.preload || std::env::var_os("VICTORY_PRELOAD").is_some_and(|v| v == "1");
+        let skip_warm_dialog =
+            std::env::var_os("VICTORY_SKIP_WARM_DIALOG").is_some_and(|v| v == "1");
         let done = play::prepare(options).and_then(|ready| {
             if preload {
                 play::preload(&ready.exe);
+            } else if !skip_warm_dialog && !launcher::run_warm_dialog(&ready.exe)? {
+                return Ok(());
             }
             victory_core::logging::init("info");
-            // F1's MFG UNLOCKER: the mod, before the layer makes its device or loads Streamline.
             play::load_mfg();
             let console = if ready.series_s { Console::SeriesS } else { Console::SeriesX };
             run::run(&ready.exe, Unimplemented::Trap, false, true, console)

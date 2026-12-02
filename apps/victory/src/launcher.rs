@@ -22,6 +22,11 @@ pub fn run() -> Result<()> {
     win::run_window()
 }
 
+#[cfg(windows)]
+pub(crate) fn run_warm_dialog(exe: &Path) -> Result<bool> {
+    win::run_warm_dialog(exe)
+}
+
 /// Returns `true` when started directly from Windows Explorer with its own transient console.
 #[cfg(windows)]
 pub(crate) fn launched_from_explorer() -> bool {
@@ -495,7 +500,9 @@ mod win {
         let exe = launch_exe_path(&cur);
         let args = super::build_play_args(&s.exe, s.console_idx, s.res_idx);
         let mut cmd = Command::new(exe);
-        cmd.args(&args).creation_flags(CREATE_NEW_CONSOLE);
+        cmd.args(&args)
+            .env("VICTORY_SKIP_WARM_DIALOG", "1")
+            .creation_flags(CREATE_NEW_CONSOLE);
         apply_config_env(&mut cmd);
         match cmd.spawn() {
             Ok(_) => {
