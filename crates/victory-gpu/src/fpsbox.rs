@@ -136,6 +136,16 @@ fn lines(tenths: u32, stats: Option<crate::stats::Stats>) -> Vec<String> {
     out.into_iter().map(|line| fit(&line, COLUMNS)).collect()
 }
 
+/// Extends [`lines`] with a live `PSO WARM <N>` indicator while background
+/// pipeline compilation is active (`pending > 0`), hiding automatically at `0`.
+fn lines_with_pending(tenths: u32, stats: Option<crate::stats::Stats>, pending: u64) -> Vec<String> {
+    let mut out = lines(tenths, stats);
+    if pending > 0 {
+        out.push(fit(&format!("PSO WARM {pending}"), COLUMNS));
+    }
+    out
+}
+
 /// `line` in exactly `columns` glyphs: cut, or filled with spaces.
 fn fit(line: &str, columns: usize) -> String {
     let mut out: String = line.chars().take(columns).collect();
@@ -239,7 +249,7 @@ unsafe impl Send for Made {}
 #[derive(Default)]
 struct Panel {
     made_for: Option<(i32, u32, usize, usize)>,
-    shown: Option<(u32, u64)>,
+    shown: Option<(u32, u64, u64)>,
     source: Option<Made>,
     rects: Vec<(u32, u32, u32, u32)>,
 }
@@ -267,7 +277,12 @@ pub(crate) fn draw(host: &crate::host::Host, list: &ID3D12GraphicsCommandList, b
         crate::stats::now()
     });
     let look = stats.flatten();
-    let (columns, rows) = if mode == Mode::All { (COLUMNS, 4) } else { (RATE_COLUMNS, 1) };
+    let pending = if mode == Mode::All { crate::pipeline::making() } else { 0 };
+    let (columns, rows) = if mode == Mode::All {
+        (COLUMNS, if pending > 0 { 5 } else { 4 })
+    } else {
+        (RATE_COLUMNS, 1)
+    };
     let mut panel = PANEL.lock().unwrap_or_else(|e| e.into_inner());
     let panel = panel.get_or_insert_with(Panel::default);
     let made_for = Some((format.0, scale, columns, rows));
@@ -277,10 +292,10 @@ pub(crate) fn draw(host: &crate::host::Host, list: &ID3D12GraphicsCommandList, b
         std::mem::forget(panel.source.take());
         *panel = Panel { made_for, ..Default::default() };
     }
-    let key = (tenths, look.map_or(0, |(number, _)| number));
+    let key = (tenths, look.map_or(0, |(number, _)| number), pending);
     if panel.shown != Some(key) {
         let text = if mode == Mode::All {
-            lines(tenths, look.map(|(_, s)| s)).join("\n")
+            lines_with_pending(tenths, look.map(|(_, s)| s), pending).join("\n")
         } else {
             fit(&text(tenths), RATE_COLUMNS)
         };
@@ -400,6 +415,15 @@ mod tests {
         assert_eq!((w, h), ((COLUMNS as u32 * 6 - 1 + 4) * 3, (4 * 9 - 2 + 4) * 3));
         assert!(!rects.is_empty());
         assert_eq!(fit(&text(7), RATE_COLUMNS).len(), fit(&text(99_999), RATE_COLUMNS).len());
+
+        let idle = lines_with_pending(123, Some(stats), 0);
+        assert_eq!(idle.len(), 4);
+        let warming = lines_with_pending(123, Some(stats), 42);
+        assert_eq!(warming.len(), 5);
+        assert_eq!(warming[4].trim_end(), "PSO WARM 42");
+        for c in warming[4].chars().filter(|c| *c != ' ') {
+            assert!(glyph(c).iter().any(|&r| r != 0), "no glyph for {c:?}");
+        }
     }
 
     #[test]
