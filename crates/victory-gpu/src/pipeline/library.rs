@@ -62,6 +62,11 @@ pub fn use_pipeline_cache(dir: PathBuf) {
     let _ = DIR.set(dir);
 }
 
+/// The folder the library is kept in.
+pub(super) fn folder() -> Option<PathBuf> {
+    DIR.get().cloned()
+}
+
 /// Host pipelines created, loaded from the library, and title pipelines
 /// started at creation, since the start.
 pub(crate) static MADE: AtomicU64 = AtomicU64::new(0);
@@ -250,6 +255,60 @@ static CALLS: Mutex<Vec<(u32, &'static str, String, u64)>> = Mutex::new(Vec::new
 thread_local! {
     /// The pipeline this thread is making (its shaders), for [`CALLS`].
     static LABEL: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    /// Whether the pipeline this thread makes has static samplers
+    /// ([`with_static_samplers`]).
+    static STATIC_SAMPLERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The pipelines this thread makes while the guard lives have static
+/// samplers (`samplers`): they are made, never loaded from or stored in the
+/// library, unless `VICTORY_LIBRARY_STATIC_SAMPLERS=1`.
+///
+/// Why: the card's driver (NVIDIA, 4070 SUPER) keeps static samplers in a
+/// table of its own and puts their places in that table into the compiled
+/// pipeline. A pipeline loaded from the library in another process keeps the
+/// places of the process that stored it; where that process made other
+/// static samplers first, they are other samplers. Measured
+/// (`examples/lut3d_probe.rs`): a pipeline whose root signature has a point,
+/// a linear and a trilinear sampler, stored, then loaded in a process that
+/// made ten other static samplers before its own, sampled a 3D table
+/// through the linear one unfiltered (every result a table entry); made in
+/// that process instead, filtered. In the title, PS_CompositeNMB loaded so
+/// read its colour-grading tables unfiltered: posterized light in steps of
+/// 0.44 stops with green and magenta fringes (2026-11-26 runs; made in the
+/// run, the image was smooth). Every loaded pipeline with static samplers
+/// may read through another one's: other filters, address modes, levels
+/// and comparisons.
+/// shortcut: they are compiled every run (the driver's own cache on disk
+/// makes that quick); a fixed order of static samplers made before any
+/// pipeline would let the library keep them again.
+pub(crate) fn with_static_samplers(samplers: bool) -> StaticSamplers {
+    StaticSamplers(STATIC_SAMPLERS.replace(samplers && !static_samplers_kept()))
+}
+
+/// A precreated mesh PSO is only valid on the device/process which made it.
+pub(super) fn without_disk_library() -> StaticSamplers {
+    StaticSamplers(STATIC_SAMPLERS.replace(true))
+}
+
+/// While it lives, the pipelines this thread makes skip the library if they
+/// have static samplers ([`with_static_samplers`]); the setting before it
+/// comes back when it is dropped.
+pub(crate) struct StaticSamplers(bool);
+
+impl Drop for StaticSamplers {
+    fn drop(&mut self) {
+        STATIC_SAMPLERS.set(self.0);
+    }
+}
+
+/// `VICTORY_LIBRARY_STATIC_SAMPLERS=1`: pipelines with static samplers are
+/// loaded from and stored in the library too, as before.
+fn static_samplers_kept() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_LIBRARY_STATIC_SAMPLERS").is_some_and(|v| v == "1")
+    })
 }
 
 /// Names the pipeline this thread makes next.
@@ -429,28 +488,18 @@ fn one_call() -> Option<MutexGuard<'static, ()>> {
 }
 
 const LIBRARY_FILE: &str = "host-pipelines.bin";
-/// A library the driver refused, kept as it was ([`open`]).
-const REJECTED_FILE: &str = "host-pipelines.rejected.bin";
 /// A saved library that could not replace [`LIBRARY_FILE`] while this run
 /// had it mapped (a system that refuses to replace a mapped file): the next
 /// start renames it over the library first ([`Blob::of`]).
 const NEXT_FILE: &str = "host-pipelines.next";
 const EARLY_FILE: &str = "early-pipelines.txt";
 /// Title pipelines listed for an early start, at most.
-const EARLY_MAX: usize = 8192;
+const EARLY_MAX: usize = 100_000;
 
 fn library() -> Option<&'static Library> {
     static LIBRARY: OnceLock<Option<Library>> = OnceLock::new();
     LIBRARY
         .get_or_init(|| {
-            // With RenderDoc loaded the device is RenderDoc's: the card's
-            // library is not for it, and what it would save is not for
-            // the card. Neither read nor written in such a run.
-            #[cfg(feature = "diagnostics")]
-            if crate::renderdoc::loaded() {
-                tracing::info!("RenderDoc is loaded: the host pipeline library is neither read nor saved in this run");
-                return None;
-            }
             let device = crate::host::host()?.device.cast::<ID3D12Device1>().ok()?;
             let blob = DIR.get().map_or(Blob::None, |d| Blob::of(d));
             let library = open(&device, blob);
@@ -462,16 +511,34 @@ fn library() -> Option<&'static Library> {
         .as_ref()
 }
 
+/// vkd3d-proton refuses a zero-length blob whose pointer is not null; a Rust
+/// empty slice's pointer never is.
+fn null_when_empty(bytes: &[u8]) -> *const std::ffi::c_void {
+    if bytes.is_empty() {
+        return std::ptr::null();
+    }
+    bytes.as_ptr().cast()
+}
+
 /// The library in `blob`, or an empty one if the host rejects the blob (an
 /// adapter or driver change, damage).
 fn open(device: &ID3D12Device1, blob: Blob) -> Option<Library> {
     let make = |bytes: &[u8]| -> windows::core::Result<ID3D12PipelineLibrary1> {
+        let pointer = null_when_empty(bytes);
+        let mut library: Option<ID3D12PipelineLibrary> = None;
         // SAFETY: the bytes outlive the library (kept beside it).
         unsafe {
-            device.CreatePipelineLibrary::<ID3D12PipelineLibrary>(bytes)?.cast()
+            (Interface::vtable(device).CreatePipelineLibrary)(
+                Interface::as_raw(device),
+                pointer,
+                bytes.len(),
+                &ID3D12PipelineLibrary::IID,
+                (&raw mut library).cast(),
+            )
+            .ok()?;
         }
+        library.ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_POINTER))?.cast()
     };
-    let mut rejected = false;
     if !blob.bytes().is_empty() {
         match make(blob.bytes()) {
             Ok(library) => {
@@ -490,10 +557,7 @@ fn open(device: &ID3D12Device1, blob: Blob) -> Option<Library> {
                     saving: RwLock::new(()),
                 });
             }
-            Err(e) => {
-                rejected = true;
-                tracing::warn!(error = %e, "host pipeline library rejected; starting an empty one (the rejected file is kept as {REJECTED_FILE})");
-            }
+            Err(e) => tracing::info!(error = %e, "host pipeline library rejected; starting an empty one"),
         }
     } else {
         tracing::info!("no host pipeline library yet; starting an empty one");
@@ -501,15 +565,6 @@ fn open(device: &ID3D12Device1, blob: Blob) -> Option<Library> {
     // The rejected bytes are let go (a mapped file is unmapped) before the
     // empty library is made: nothing reads them any more.
     drop(blob);
-    // And the file is kept under another name, not written over by this
-    // run's first save: a refusal may be this device's alone (run 263:
-    // RenderDoc's device refused the card's library, an empty one was
-    // saved over 366 MB of built pipelines, and the next run drew black
-    // until they were built again).
-    if rejected && let Some(dir) = DIR.get()
-        && let Err(e) = std::fs::rename(dir.join(LIBRARY_FILE), dir.join(REJECTED_FILE)) {
-            tracing::warn!(error = %e, "the rejected host pipeline library could not be kept under its other name");
-        }
     let library = make(&[]).ok()?;
     Some(Library {
         library,
@@ -538,7 +593,7 @@ pub(crate) fn pipeline(
     create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
     let wide = HSTRING::from(name);
-    let Some(library) = library() else {
+    let Some(library) = library().filter(|_| !STATIC_SAMPLERS.get()) else {
         MADE.fetch_add(1, Ordering::Relaxed);
         return create();
     };
@@ -555,6 +610,7 @@ pub(crate) fn pipeline(
     let refused = match loaded {
         Ok(pso) => {
             LOADED.fetch_add(1, Ordering::Relaxed);
+            note_live(&wide, &pso);
             crate::host::trail(|| {
                 let label = LABEL.with(|l| l.borrow().clone());
                 format!("pipeline library: loaded {label} in {:.1} ms", began.elapsed().as_secs_f64() * 1e3)
@@ -576,55 +632,139 @@ pub(crate) fn pipeline(
             began.elapsed().as_secs_f64() * 1e3
         )
     });
+    note_live(&wide, &pso);
     let _all = one_call();
-    let _stores = library.saving.read().unwrap_or_else(|e| e.into_inner());
-    let _call = call("store", name);
-    // SAFETY: a live pipeline; a name already stored (a description that
-    // differs) is refused, which leaves the library as it was.
-    if unsafe { library.library.StorePipeline(PCWSTR(wide.as_ptr()), &pso) }.is_ok() {
-        library.added.fetch_add(1, Ordering::Relaxed);
+    match library.saving.try_read() {
+        Ok(_stores) => store(library, &wide, &pso),
+        // A save is writing the library out: stored after it ([`store_later`]).
+        Err(std::sync::TryLockError::WouldBlock) if store_later() => {
+            LATER.lock().unwrap_or_else(|e| e.into_inner()).push((wide, Later(pso.clone())));
+        }
+        Err(_) => {
+            let _stores = library.saving.read().unwrap_or_else(|e| e.into_inner());
+            store(library, &wide, &pso);
+        }
     }
     Ok(pso)
 }
 
-/// One save at a time: serialising and publishing must not interleave, or an
-/// older snapshot could overwrite a newer one.
-static SAVING: Mutex<()> = Mutex::new(());
+/// As [`save`], from a worker while more pipelines are still queued.
+///
+/// Every save serialises the whole library (over a gigabyte once it is warm)
+/// and, while it does, holds off every store; in the middle of a burst of new
+/// pipelines (a new area, a cutscene) that is exactly when the title is
+/// waiting on them, and the write competes with texture streaming for the
+/// disk. Saves in a burst are kept to one every `VICTORY_LIBRARY_SAVE_BUSY_S`
+/// seconds (default 180; 20 as before); the save when the queue runs dry and
+/// the one at exit are as they were.
+pub(crate) fn save_while_busy() {
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    static EVERY: OnceLock<std::time::Duration> = OnceLock::new();
+    let every = *EVERY.get_or_init(|| {
+        let secs = std::env::var("VICTORY_LIBRARY_SAVE_BUSY_S").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(180);
+        std::time::Duration::from_secs(secs)
+    });
+    {
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        match *last {
+            // The first busy save of the run waits a full interval too.
+            None => {
+                *last = Some(std::time::Instant::now());
+                return;
+            }
+            Some(t) if t.elapsed() < every => return,
+            _ => *last = Some(std::time::Instant::now()),
+        }
+    }
+    save(false);
+}
+
+/// Stores `pso` as `name`; the caller holds `library.saving` for reading.
+fn store(library: &Library, name: &HSTRING, pso: &ID3D12PipelineState) {
+    let _call = call("store", &name.to_string());
+    // SAFETY: a live pipeline; a name already stored (a description that
+    // differs) is refused, which leaves the library as it was.
+    if unsafe { library.library.StorePipeline(PCWSTR(name.as_ptr()), pso) }.is_ok() {
+        library.added.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Whether a pipeline made while a save writes the library out is stored
+/// after the save, and handed to the draws that wait for it at once (on by
+/// default; `VICTORY_LIBRARY_STORE_LATER=0`: its worker waits for the save,
+/// as before). A save of a library of 4.78 GB (an RTX run of 2026-11-28)
+/// takes seconds, and every pipeline made meanwhile, one a frame waits for
+/// among them, waited for it before it was used.
+fn store_later() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LIBRARY_STORE_LATER").is_none_or(|v| v != "0"))
+}
+
+/// A pipeline made during a save, for [`LATER`].
+struct Later(ID3D12PipelineState);
+// SAFETY: D3D12 objects are free-threaded.
+unsafe impl Send for Later {}
+
+/// Pipelines made while a save wrote the library out, stored after it.
+static LATER: Mutex<Vec<(HSTRING, Later)>> = Mutex::new(Vec::new());
+
+/// Stores the pipelines made during a save ([`LATER`]).
+fn store_waiting(library: &Library) {
+    let waiting = std::mem::take(&mut *LATER.lock().unwrap_or_else(|e| e.into_inner()));
+    if waiting.is_empty() {
+        return;
+    }
+    let _stores = library.saving.read().unwrap_or_else(|e| e.into_inner());
+    for (name, Later(pso)) in &waiting {
+        store(library, name, pso);
+    }
+}
 
 /// Writes the library and the early list if pipelines were added since the
 /// last save and `SAVE_EVERY` has passed (or `now`).
+///
+/// Under host memory pressure ([`crate::residency::pressured`]) the interval
+/// is `SAVE_EVERY_PRESSURED` instead: the serialised library (over a gigabyte
+/// once warm) is written through the PC's memory, and on a 32 GB PC that ran
+/// pressured for a whole session (log of 2026-11-27, commit headroom 3.4 GB)
+/// those pages pushed the title's own out, and its threads stalled on page
+/// faults. The save at exit (`now`) is unchanged, so nothing made is lost
+/// unless the process ends without one.
 pub(crate) fn save(now: bool) {
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
-    const SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(20);
+    const SAVE_EVERY_PRESSURED: std::time::Duration = std::time::Duration::from_secs(600);
     let (Some(dir), Some(library)) = (DIR.get(), library()) else { return };
     {
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-        if !now && last.is_some_and(|t| t.elapsed() < SAVE_EVERY) {
+        let every = if crate::residency::pressured() {
+            SAVE_EVERY_PRESSURED
+        } else {
+            save_every(SAVED.load(Ordering::Relaxed).max(BLOB.load(Ordering::Relaxed)))
+        };
+        if !now && last.is_some_and(|t| t.elapsed() < every) {
             return;
         }
         *last = Some(std::time::Instant::now());
     }
-    let _saving = SAVING.lock().unwrap_or_else(|e| e.into_inner());
     if let Err(e) = std::fs::create_dir_all(dir) {
         tracing::warn!(error = %e, "host pipeline library not saved");
         return;
     }
+    // Those made during the last save go into this one.
+    store_waiting(library);
     let tmp = dir.join(LIBRARY_FILE).with_extension("tmp");
-    let (used_changed, used_generation, used) = {
-        let mut u = used();
-        let set = u.get_or_insert_with(HashSet::new);
-        (
-            USED_CHANGED.load(Ordering::Acquire),
-            USED_GENERATION.load(Ordering::Acquire),
-            set.iter().cloned().collect::<Vec<String>>(),
-        )
-    };
+    // The bytes of the library written to `tmp`; 0 when no pipeline was
+    // added: the library on disk is then what it was, and only the early
+    // list is written (a title pipeline first drawn with wrote all 1,352 MB
+    // of the library again: run 60's second save).
     let bytes = {
         let _all = one_call();
         // No store between asking the size and writing; loads go on.
         let _alone = library.saving.write().unwrap_or_else(|e| e.into_inner());
-        let added = library.added.load(Ordering::Relaxed);
-        if !used_changed && added == 0 {
+        // (Once the library was rebuilt at the end of the run, what is
+        // stored later is not written over it: [`compact`].)
+        let added = if COMPACTED.load(Ordering::Relaxed) { 0 } else { library.added.load(Ordering::Relaxed) };
+        if !USED_CHANGED.swap(false, Ordering::Relaxed) && added == 0 {
             return;
         }
         if added == 0 {
@@ -643,6 +783,10 @@ pub(crate) fn save(now: bool) {
             size
         }
     };
+    // Through `used`: a process that asked for none yet (`victory shaders`)
+    // must not write the earlier runs' list over with nothing.
+    let used: Vec<String> = used().iter().flatten().cloned().collect();
+    store_waiting(library);
     let library_written = if bytes > 0 { replace_library(dir, &tmp) } else { Ok(()) };
     if bytes > 0 && library_written.is_ok() {
         // In place unless the system refused and the new one waits beside it.
@@ -658,16 +802,10 @@ pub(crate) fn save(now: bool) {
             )
         });
     }
-    let written = library_written.and_then(|()| {
-        if used_changed {
-            write_atomically(&dir.join(EARLY_FILE), used.join("\n").as_bytes())?;
-            let _u = USED.lock().unwrap_or_else(|e| e.into_inner());
-            if USED_GENERATION.load(Ordering::Acquire) == used_generation {
-                USED_CHANGED.store(false, Ordering::Release);
-            }
-        }
-        Ok(())
-    });
+    let slow: Vec<String> = slow_ones().iter().flatten().map(|(key, ms)| format!("{key} {ms}")).collect();
+    let written = library_written
+        .and_then(|()| write_atomically(&dir.join(SLOW_FILE), slow.join("\n").as_bytes()))
+        .and_then(|()| write_atomically(&dir.join(EARLY_FILE), used.join("\n").as_bytes()));
     match written {
         Ok(()) => tracing::info!(
             bytes,
@@ -679,6 +817,161 @@ pub(crate) fn save(now: bool) {
         ),
         Err(e) => tracing::warn!(error = %e, "host pipeline library not saved"),
     }
+}
+
+/// The pipelines this run loaded from the library or stored in it, by
+/// name ([`compact`] keeps those).
+static LIVE: Mutex<Vec<(HSTRING, Later)>> = Mutex::new(Vec::new());
+/// The library was rebuilt at the end of the run ([`compact`]).
+static COMPACTED: AtomicBool = AtomicBool::new(false);
+
+fn note_live(name: &HSTRING, pso: &ID3D12PipelineState) {
+    if keep_bytes() != 0 {
+        LIVE.lock().unwrap_or_else(|e| e.into_inner()).push((name.clone(), Later(pso.clone())));
+    }
+}
+
+/// The library is rebuilt at the end of a title's run once it is larger
+/// than this (`VICTORY_LIBRARY_KEEP_MB`, 1024; 0: never, it grows as
+/// before). The host's library has no way to take a pipeline out, and
+/// every change of a translation stores its pipelines under new names
+/// beside the old ones: the library of an RTX run of 2026-11-28 held
+/// 80,703 pipelines in 4.78 GB, of which the run loaded 986.
+fn keep_bytes() -> u64 {
+    static BYTES: OnceLock<u64> = OnceLock::new();
+    *BYTES.get_or_init(|| {
+        std::env::var("VICTORY_LIBRARY_KEEP_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(1024) << 20
+    })
+}
+
+/// A run that used fewer pipelines than this (one that ended at the menu)
+/// leaves the library as it is: rebuilt from those, it would lose the
+/// world's. That RTX run used about 2,700.
+const COMPACT_LEAST: usize = 1000;
+
+/// Whether a library of `bytes`, at the end of a run that used `used`
+/// pipelines, is rebuilt from those alone.
+fn compacts(bytes: u64, used: usize, keep: u64) -> bool {
+    keep != 0 && bytes > keep && used >= COMPACT_LEAST
+}
+
+/// What [`rebuild`] put in the new library: pipelines kept, names that
+/// came again (a pipeline the title made twice is loaded twice), and
+/// pipelines the new library refused.
+#[derive(Debug, Default, PartialEq)]
+struct Rebuilt {
+    kept: usize,
+    again: usize,
+    refused: usize,
+}
+
+/// A new library holding `live` alone (each name once), and what it holds.
+fn rebuild(
+    device: &ID3D12Device1,
+    live: &[(HSTRING, Later)],
+) -> windows::core::Result<(ID3D12PipelineLibrary1, Rebuilt)> {
+    // SAFETY: an empty library reads no bytes.
+    let fresh: ID3D12PipelineLibrary1 = unsafe { device.CreatePipelineLibrary::<ID3D12PipelineLibrary>(&[])?.cast()? };
+    let mut seen = HashSet::new();
+    let mut rebuilt = Rebuilt::default();
+    for (name, Later(pso)) in live {
+        if !seen.insert(name.to_string()) {
+            rebuilt.again += 1;
+            continue;
+        }
+        // SAFETY: a live pipeline; a name stored twice is refused.
+        if unsafe { fresh.StorePipeline(PCWSTR(name.as_ptr()), pso) }.is_ok() {
+            rebuilt.kept += 1;
+        } else {
+            rebuilt.refused += 1;
+        }
+    }
+    Ok((fresh, rebuilt))
+}
+
+/// At the end of a title's run: a library grown past [`keep_bytes`] is
+/// written anew with the pipelines this run used alone, in place of the
+/// whole. The early list still names the title's other pipelines, so the
+/// next run starts them at their creation, as before; those no longer in
+/// the library are compiled then, which the driver's own cache on disk
+/// makes quick where it holds them (`victory warm` fills it).
+fn compact() {
+    let (Some(dir), Some(library), Some(host)) = (DIR.get(), library(), crate::host::host()) else {
+        return;
+    };
+    let Ok(device) = host.device.cast::<ID3D12Device1>() else { return };
+    let live = std::mem::take(&mut *LIVE.lock().unwrap_or_else(|e| e.into_inner()));
+    let _all = one_call();
+    let _alone = library.saving.write().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: a plain query.
+    let before = unsafe { library.library.GetSerializedSize() } as u64;
+    if !compacts(before, live.len(), keep_bytes()) {
+        if keep_bytes() != 0 && before > keep_bytes() {
+            tracing::info!(
+                bytes = before,
+                used = live.len(),
+                "host pipeline library not rebuilt: this run used too few pipelines"
+            );
+        }
+        return;
+    }
+    let _call = call("rebuild", "the whole library");
+    let written = rebuild(&device, &live).map_err(|e| std::io::Error::other(e.to_string())).and_then(|(fresh, rebuilt)| {
+        // SAFETY: a plain query.
+        let size = unsafe { fresh.GetSerializedSize() };
+        let tmp = dir.join(LIBRARY_FILE).with_extension("tmp");
+        if let Err(e) = serialise(&fresh, &tmp, size) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        replace_library(dir, &tmp)?;
+        Ok((rebuilt, size))
+    });
+    match written {
+        Ok((Rebuilt { kept, again, refused }, size)) => {
+            COMPACTED.store(true, Ordering::Relaxed);
+            library.added.store(0, Ordering::Relaxed);
+            SAVED.store(size as u64, Ordering::Relaxed);
+            tracing::info!(
+                before,
+                after = size,
+                kept,
+                again,
+                refused,
+                "host pipeline library rebuilt with the pipelines this run used (VICTORY_LIBRARY_KEEP_MB=0: never)"
+            );
+        }
+        Err(e) => tracing::warn!(error = %e, "host pipeline library not rebuilt; saved whole"),
+    }
+}
+
+/// At the end of a title's run: [`compact`], then [`save`] what is left.
+/// (Not for the tools that fill the library, `victory preload`: their few
+/// pipelines would take the place of the whole.)
+pub(crate) fn finish() {
+    compact();
+    save(true);
+}
+
+/// How long a save waits after the last one while a run goes on, for a
+/// library of `bytes`: 20 s up to 256 MB, and as much longer as it is
+/// larger (6 min at 4.78 GB), so that saves write at most about 13 MB a
+/// second on average. A save writes the whole library again, however few
+/// pipelines were added: at 4.78 GB (an RTX run of 2026-11-28) that was
+/// 4.78 GB of the file cache dirtied every 20 s while new pipelines came
+/// in, beside the title's own streaming. The save at the end of a run is
+/// not held back. `VICTORY_LIBRARY_SAVE_S=<seconds>`: that long whatever the size
+/// (20: as before).
+fn save_every(bytes: u64) -> std::time::Duration {
+    static ASKED: OnceLock<Option<u64>> = OnceLock::new();
+    let asked = *ASKED.get_or_init(|| std::env::var("VICTORY_LIBRARY_SAVE_S").ok().and_then(|v| v.trim().parse().ok()));
+    save_every_for(bytes, asked)
+}
+
+fn save_every_for(bytes: u64, asked: Option<u64>) -> std::time::Duration {
+    const BASE_S: u64 = 20;
+    const BASE_BYTES: u64 = 256 << 20;
+    std::time::Duration::from_secs(asked.unwrap_or_else(|| (BASE_S * bytes / BASE_BYTES).max(BASE_S)))
 }
 
 /// Writes the library's `size` serialised bytes to the file `tmp`: through
@@ -711,17 +1004,69 @@ fn replace_library(dir: &std::path::Path, tmp: &std::path::Path) -> std::io::Res
 }
 
 /// Writes `bytes` to a temporary file beside `path`, then renames it over
-/// `path`: a reader never sees a part.
+/// `path`: a reader never sees a part. Serialised so concurrent worker and
+/// shutdown saves do not race on the same staging file or target rename.
 fn write_atomically(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, path)
+    use std::sync::atomic::AtomicU64;
+    static WRITING: Mutex<()> = Mutex::new(());
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let _guard = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".tmp-{}-{n}", std::process::id()));
+    let tmp = path.with_file_name(name);
+    let res = std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, path));
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
+}
+
+/// How long each title pipeline that took long to make took, in ms (beside
+/// the early list; a key may be there more than once).
+const SLOW_FILE: &str = "slow-pipelines.txt";
+/// A pipeline that takes this long is one ([`slow`]).
+pub(crate) const SLOW_MS: u64 = 1000;
+static SLOW: Mutex<Option<std::collections::HashMap<String, u64>>> = Mutex::new(None);
+
+fn slow_ones() -> std::sync::MutexGuard<'static, Option<std::collections::HashMap<String, u64>>> {
+    let mut slow = SLOW.lock().unwrap_or_else(|e| e.into_inner());
+    if slow.is_none() {
+        let listed = DIR.get().and_then(|d| std::fs::read_to_string(d.join(SLOW_FILE)).ok()).unwrap_or_default();
+        *slow = Some(
+            listed
+                .lines()
+                .filter_map(|l| l.split_once(' '))
+                .filter_map(|(key, ms)| Some((key.to_owned(), ms.parse().ok()?)))
+                .collect(),
+        );
+    }
+    slow
+}
+
+/// Whether making the title pipeline with `key` took [`SLOW_MS`] in this or
+/// an earlier run.
+pub(crate) fn slow(key: &str) -> bool {
+    slow_ones().as_ref().is_some_and(|s| s.contains_key(key))
+}
+
+/// The title pipeline with `key` took `ms` to make.
+pub(crate) fn note_time(key: &str, ms: u64) {
+    if ms < SLOW_MS {
+        return;
+    }
+    let mut slow = slow_ones();
+    let known = slow.get_or_insert_default().entry(key.to_owned()).or_insert(0);
+    if ms > *known {
+        *known = ms;
+        // With the next save of the early list.
+        USED_CHANGED.store(true, Ordering::Relaxed);
+    }
 }
 
 /// Title pipeline keys requested by draws or dispatches (this run and the last).
 static USED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 static USED_CHANGED: AtomicBool = AtomicBool::new(false);
-static USED_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 fn used() -> std::sync::MutexGuard<'static, Option<HashSet<String>>> {
     let mut used = USED.lock().unwrap_or_else(|e| e.into_inner());
@@ -738,7 +1083,15 @@ fn used() -> std::sync::MutexGuard<'static, Option<HashSet<String>>> {
 }
 
 /// Whether the title pipeline with `key` was requested in this or an earlier run.
+///
+/// `VICTORY_EARLY_ALL=1`: every title pipeline is started at creation,
+/// requested before or not, so that the driver's own cache holds it for
+/// later runs.
 pub(crate) fn wanted_early(key: &str) -> bool {
+    static ALL: OnceLock<bool> = OnceLock::new();
+    if *ALL.get_or_init(|| std::env::var_os("VICTORY_EARLY_ALL").is_some_and(|v| v == "1")) {
+        return true;
+    }
     used().as_ref().is_some_and(|s| s.contains(key))
 }
 
@@ -747,14 +1100,72 @@ pub(crate) fn note_used(key: &str) {
     let mut used = used();
     let set = used.get_or_insert_with(HashSet::new);
     if set.len() < EARLY_MAX && set.insert(key.to_owned()) {
-        USED_GENERATION.fetch_add(1, Ordering::Release);
-        USED_CHANGED.store(true, Ordering::Release);
+        USED_CHANGED.store(true, Ordering::Relaxed);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_large_libraries_of_runs_that_reached_the_world_are_rebuilt() {
+        let gb = 1u64 << 30;
+        assert!(compacts(5 * gb, 2700, gb));
+        assert!(!compacts(gb / 2, 2700, gb), "small enough");
+        assert!(!compacts(5 * gb, 200, gb), "a run that ended at the menu");
+        assert!(!compacts(5 * gb, 2700, 0), "switched off");
+    }
+
+    /// A rebuilt library holds what it was given, each name once, and
+    /// opens again from its bytes.
+    #[test]
+    fn a_rebuilt_library_holds_the_pipelines_it_was_given() {
+        const CS: &str = "#define R \"RootFlags(0)\"\n[RootSignature(R)] [numthreads(1, 1, 1)] void main() {}";
+        let Some(host) = crate::host::host() else {
+            return; // no host GPU here
+        };
+        let device = host.device.cast::<ID3D12Device1>().unwrap();
+        let code = crate::host::compile(CS, windows::core::s!("main"), windows::core::s!("cs_5_1")).unwrap();
+        // SAFETY: plain object creation; the code lives through the calls,
+        // the root signature is inside it.
+        let pso: ID3D12PipelineState = unsafe {
+            let root: ID3D12RootSignature = device.CreateRootSignature(0, &code).unwrap();
+            device
+                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: code.as_ptr().cast(),
+                        BytecodeLength: code.len(),
+                    },
+                    ..Default::default()
+                })
+                .unwrap()
+        };
+        let name = HSTRING::from("rebuilt");
+        let live = vec![(name.clone(), Later(pso.clone())), (name.clone(), Later(pso.clone()))];
+        let (fresh, rebuilt) = rebuild(&device, &live).expect("rebuilt");
+        assert_eq!(rebuilt, Rebuilt { kept: 1, again: 1, refused: 0 });
+        // SAFETY: a live pipeline; the name is there already, so refused.
+        assert!(unsafe { fresh.StorePipeline(PCWSTR(name.as_ptr()), &pso) }.is_err());
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = dir.path().join("rebuilt.bin");
+        // SAFETY: a plain query.
+        let size = unsafe { fresh.GetSerializedSize() };
+        serialise(&fresh, &tmp, size).unwrap();
+        let reopened = open(&device, Blob::Held(std::fs::read(&tmp).unwrap())).expect("a library");
+        assert!(!matches!(reopened._blob, Blob::None), "the rebuilt library was refused");
+    }
+
+    #[test]
+    fn saves_of_large_libraries_wait_longer() {
+        let s = |bytes, asked| save_every_for(bytes, asked).as_secs();
+        assert_eq!(s(0, None), 20);
+        assert_eq!(s(256 << 20, None), 20);
+        assert_eq!(s(1 << 30, None), 80);
+        assert_eq!(s(4_781_301_298, None), 356);
+        assert_eq!(s(4_781_301_298, Some(20)), 20);
+    }
 
     #[test]
     fn names_change_with_what_goes_into_the_pipeline() {
@@ -766,6 +1177,32 @@ mod tests {
         assert_ne!(a, name("mesh", b"root", &[b"vs", b"ps"], "state"));
         // Parts do not run into each other.
         assert_ne!(a, name("graphics", b"root", &[b"vsp", b"s"], "state"));
+    }
+
+    /// A pipeline with static samplers is made, not looked up in the library
+    /// (with or without a host); the guard gives the setting back.
+    #[test]
+    fn pipelines_with_static_samplers_skip_the_library() {
+        let looked = std::cell::Cell::new(false);
+        {
+            let _guard = with_static_samplers(true);
+            let made = pipeline(
+                "with static samplers",
+                |_, _| {
+                    looked.set(true);
+                    Err(windows::core::Error::empty())
+                },
+                || Err(windows::core::Error::empty()),
+            );
+            assert!(made.is_err());
+            assert!(!looked.get(), "the library was asked");
+            {
+                let _inner = with_static_samplers(false);
+                assert!(!STATIC_SAMPLERS.get());
+            }
+            assert!(STATIC_SAMPLERS.get());
+        }
+        assert!(!STATIC_SAMPLERS.get());
     }
 
     #[test]
@@ -879,5 +1316,28 @@ mod tests {
             pattern(page * 4096, &mut expected);
             assert!(bytes == &expected[..], "page {page} of the replaced library no longer reads as the old file");
         }
+    }
+
+    #[test]
+    fn concurrent_write_atomically_never_fails_or_truncates() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("host-pipelines.bin");
+        let threads: Vec<_> = (0..4)
+            .map(|t| {
+                let target = target.clone();
+                std::thread::spawn(move || {
+                    let payload = vec![b'a' + t as u8; 4096];
+                    for _ in 0..30 {
+                        write_atomically(&target, &payload).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        let final_bytes = std::fs::read(&target).unwrap();
+        assert_eq!(final_bytes.len(), 4096);
+        assert!(final_bytes.iter().all(|&b| b == final_bytes[0]));
     }
 }
