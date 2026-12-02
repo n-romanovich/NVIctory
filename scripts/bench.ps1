@@ -173,6 +173,18 @@ switch ($Preset) {
     "custom"    { }
 }
 
+$doctorScript = Join-Path $PSScriptRoot "doctor.ps1"
+if ((Test-Path $doctorScript) -and $Preset -ne "custom") {
+    $autoTune = & $doctorScript -AsHashtable
+    foreach ($k in @("VICTORY_CARD_WINDOWS_MB", "VICTORY_CARD_BUFFERS_MB")) {
+        if ($autoTune.ContainsKey($k) -and $envMap.ContainsKey($k)) {
+            if ([int]$autoTune[$k] -lt [int]$envMap[$k]) {
+                $envMap[$k] = $autoTune[$k]
+            }
+        }
+    }
+}
+
 foreach ($k in $ExtraEnv.Keys) {
     $envMap[$k] = [string]$ExtraEnv[$k]
 }
