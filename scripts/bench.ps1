@@ -1,7 +1,7 @@
 param(
-    [ValidateSet("baseline0", "baseline1", "current", "custom")]
+    [ValidateSet("baseline0", "baseline1", "current", "highfps", "highfps1080", "custom")]
     [string]$Preset = "current",
-    [ValidateSet("diag", "perf", "release")]
+    [ValidateSet("diag", "release")]
     [string]$BuildProfile = "diag",
     [ValidateSet("series-x", "series-s")]
     [string]$Console = "series-x",
@@ -13,6 +13,7 @@ param(
     [string]$Label = "",
     [string]$DataRoot = "",
     [string]$TitleExe = "",
+    [string]$ExeName = "nvictory.exe",
     [switch]$NoAutoEnter,
     [switch]$NoShots,
     [hashtable]$ExtraEnv = @{}
@@ -67,10 +68,10 @@ if ($Build) {
     try {
         if ($BuildProfile -eq "diag") {
             cargo build --manifest-path "$RepoRoot\Cargo.toml" --profile diag -p victory --features diagnostics
-        } elseif ($BuildProfile -eq "perf") {
-            $env:RUSTFLAGS = "-C target-cpu=x86-64-v3"
-            cargo build --manifest-path "$RepoRoot\Cargo.toml" --profile perf -p victory
         } else {
+            if ([string]::IsNullOrWhiteSpace($env:RUSTFLAGS)) {
+                $env:RUSTFLAGS = "-C target-cpu=x86-64-v3"
+            }
             cargo build --manifest-path "$RepoRoot\Cargo.toml" --release -p victory
         }
         if ($LASTEXITCODE -ne 0) { throw "Build failed with exit code $LASTEXITCODE" }
@@ -79,9 +80,19 @@ if ($Build) {
     }
 }
 
-$exe = Join-Path $RepoRoot "target\$BuildProfile\victory.exe"
-if (-not (Test-Path $exe)) {
-    throw "Missing binary $exe (pass -Build first)"
+$baseExe = Join-Path $RepoRoot "target\$BuildProfile\victory.exe"
+if (-not (Test-Path $baseExe)) {
+    throw "Missing binary $baseExe (pass -Build first)"
+}
+$exe = $baseExe
+if (-not [string]::IsNullOrWhiteSpace($ExeName) -and $ExeName -ne "victory.exe") {
+    $aliasExe = Join-Path $RepoRoot "target\$BuildProfile\$ExeName"
+    $srcItem = Get-Item $baseExe
+    $dstItem = Get-Item $aliasExe -ErrorAction SilentlyContinue
+    if ($null -eq $dstItem -or $dstItem.Length -ne $srcItem.Length -or $dstItem.LastWriteTimeUtc -lt $srcItem.LastWriteTimeUtc) {
+        Copy-Item -Path $baseExe -Destination $aliasExe -Force
+    }
+    $exe = $aliasExe
 }
 
 $stamp = Get-Date -Format "yyyyMMdd_HHmmss"
@@ -152,25 +163,96 @@ $baseline1Env["VICTORY_HEAP_PASS_MARKED"] = "1"
 $baseline1Env["VICTORY_LIST_REUSE"]       = "1"
 $baseline1Env["VICTORY_REAPER"]           = "1"
 
-$currentEnv = $baseline1Env.Clone()
-$currentEnv["VICTORY_WINDOW_UPLOAD"]          = "1"
-$currentEnv["VICTORY_QUEUE2"]                 = "3"
-$currentEnv["VICTORY_TABLE_STAGES"]           = "1"
-$currentEnv["VICTORY_NEAR_WRITES"]            = "1"
-$currentEnv["VICTORY_HEAP_LOCKS"]             = "1"
-$currentEnv["VICTORY_CARD_CHANGED_LIST"]      = "1"
-$currentEnv["VICTORY_SYNC_BESIDE"]            = "1"
-$currentEnv["VICTORY_LIGHT_REFRESH"]          = "1"
-$currentEnv["VICTORY_PORT_CONSTANTS"]         = "0"
-$currentEnv["VICTORY_PORT_DESCRIPTORS"]       = "1"
-$currentEnv["VICTORY_PORT_DESCRIPTORS_CHECK"] = "8"
-$currentEnv["VICTORY_PORT_DESCRIPTORS_EVERY"] = "16"
+$currentEnv = @{
+    "VICTORY_THIN"                     = "1"
+    "VICTORY_JOIN_PARTS"               = "8"
+    "VICTORY_RELAY"                    = "2"
+    "VICTORY_RELAY_COPY"               = "1"
+    "VICTORY_WIDE_BACK"                = "1"
+    "VICTORY_CARD_REHASH_RUNS"         = "1"
+    "VICTORY_JOIN_COPIES"              = "1"
+    "VICTORY_CARD_STEPS"               = "2"
+    "VICTORY_CARD_BUFFERS_MIN_KB"      = "64"
+    "VICTORY_INDIRECT_WINDOW"          = "1"
+    "VICTORY_INDIRECT_BATCH"           = "2"
+    "VICTORY_UPLOAD_AHEAD"             = "1"
+    "VICTORY_SHOW_AFTER"               = "1"
+    "VICTORY_MAP_THREADS"              = "1"
+    "VICTORY_TEXSPK_PASS_MS"           = "4"
+    "VICTORY_PASSES_HOT"               = "1"
+    "VICTORY_WAIT_RESIDENT"            = "textures"
+    "VICTORY_HELPER_PRIORITY"          = "1"
+    "VICTORY_WC_NO_BACK"               = "1"
+    "VICTORY_WC_NO_BACK_MIN_KB"        = "64"
+    "VICTORY_WIDE_THREADS"             = "4"
+    "VICTORY_WIDE_CHUNK"               = "16"
+    "VICTORY_WIDE_SPIN"                = "0"
+    "VICTORY_LAZY_COMPARE_MB"          = "16"
+    "VICTORY_LAZY_NARROW"              = "1"
+    "VICTORY_RT_SKIP_DEAD"             = "1"
+    "VICTORY_RT_SKIP_GATHER_COPY"      = "1"
+    "VICTORY_WAVE_FOLDED"              = "0"
+    "VICTORY_SOFT_VIEWS"               = "copies"
+    "VICTORY_TEXTURE_POOL"             = "1"
+    "VICTORY_RIPE_BLOCKS"              = "0"
+    "VICTORY_TEXTURE_NO_WAIT"          = "1"
+    "VICTORY_TEXTURE_CATCHUP"          = "0"
+    "VICTORY_TEXTURE_STAGE_MS"         = "24"
+    "VICTORY_LEVELS_ON_DEMAND"         = "0"
+    "VICTORY_PRELUDE_UPLOADS"          = "1"
+    "VICTORY_SHOW_NEW_LATER"           = "1"
+    "VICTORY_POOL_SMALL"               = "0"
+    "VICTORY_TABLED_REREAD"            = "1"
+    "VICTORY_QUEUE_HOST_TEXTURES"      = "0"
+    "VICTORY_HEAP_SYNC_FIRST"          = "1"
+    "VICTORY_SYNC_IN_PLACE"            = "1"
+    "VICTORY_SPANS_QUICK"              = "1"
+    "VICTORY_SYNC_FINE"                = "1"
+    "VICTORY_HEAP_SYNC_AT_SUBMIT"      = "1"
+    "VICTORY_AMBIENT"                  = "0.8"
+    "VICTORY_AMBIENT_AIR"              = "1.5"
+    "VICTORY_AMBIENT_SPECULAR"         = "1"
+    "VICTORY_AMBIENT_REFLECT"          = "1"
+    "VICTORY_AMBIENT_REFLECT_IN"       = "CS_TemporalResolve2_Opaque,CS_TemporalResolve1_Alpha"
+    "VICTORY_AMBIENT_ALPHA"            = "4"
+    "VICTORY_BVH_MISS"                 = "1"
+    "VICTORY_NAN_SCRUB"                = "1"
+    "VICTORY_EARLY_DEPTH"              = "1"
+    "VICTORY_FAULT_UNLOCKED"           = "1"
+    "VICTORY_STORE_BESIDE"             = "1"
+    "VICTORY_OWN_CPUS"                 = "auto"
+    "VICTORY_CACHE_CORES"              = "0"
+    "VICTORY_SUBMIT_CORE"              = "0"
+    "VICTORY_LEAVE_OUT"                = "02384a60fda6f2d0,731a39171b568298"
+    "VICTORY_FRAME_INTERVAL_MS"        = "16.667"
+    "VICTORY_TEXTURE_HASH_EVERY"       = "24"
+    "VICTORY_PIPELINE_BOOK"            = "1"
+    "VICTORY_HOST_WAVE"                = "32"
+    "VICTORY_TEARING"                  = "1"
+}
+
+$highfpsEnv = $currentEnv.Clone()
+$highfpsEnv["VICTORY_NATIVE_1440P"]         = "0"
+$highfpsEnv["VICTORY_DLSS"]                 = "1"
+$highfpsEnv["VICTORY_DLSS_MODE"]            = "performance"
+$highfpsEnv["VICTORY_FRAMEGEN"]             = "0"
+$highfpsEnv["VICTORY_FSR_FRAMEGEN"]         = "1"
+$highfpsEnv["VICTORY_TEARING"]              = "0"
+$highfpsEnv["VICTORY_TEXTURE_MAX"]          = "1024"
+$fsrDir = Join-Path $DataRoot "fidelityfx"
+if ([string]::IsNullOrWhiteSpace($env:VICTORY_FIDELITYFX_DIR) -and (Test-Path $fsrDir)) {
+    $highfpsEnv["VICTORY_FIDELITYFX_DIR"] = $fsrDir
+}
+
+$highfps1080Env = $highfpsEnv.Clone()
 
 switch ($Preset) {
-    "baseline0" { foreach ($k in $baseline0Env.Keys) { $envMap[$k] = $baseline0Env[$k] } }
-    "baseline1" { foreach ($k in $baseline1Env.Keys) { $envMap[$k] = $baseline1Env[$k] } }
-    "current"   { foreach ($k in $currentEnv.Keys) { $envMap[$k] = $currentEnv[$k] } }
-    "custom"    { }
+    "baseline0"   { foreach ($k in $baseline0Env.Keys) { $envMap[$k] = $baseline0Env[$k] } }
+    "baseline1"   { foreach ($k in $baseline1Env.Keys) { $envMap[$k] = $baseline1Env[$k] } }
+    "current"     { foreach ($k in $currentEnv.Keys) { $envMap[$k] = $currentEnv[$k] } }
+    "highfps"     { foreach ($k in $highfpsEnv.Keys) { $envMap[$k] = $highfpsEnv[$k] } }
+    "highfps1080" { foreach ($k in $highfps1080Env.Keys) { $envMap[$k] = $highfps1080Env[$k] } }
+    "custom"      { }
 }
 
 foreach ($k in $ExtraEnv.Keys) {
@@ -185,17 +267,18 @@ foreach ($k in $envMap.Keys) {
 
 Write-Host "[bench] Running $Label ($BuildProfile, $Console) -> $jsonOut (log: $logOut, shots: $shotDir)"
 $sw = [System.Diagnostics.Stopwatch]::StartNew()
-Push-Location $RepoRoot
+$errLog = "$logOut.err"
 $exitCode = 1
 try {
-    $ErrorActionPreference = "Continue"
-    & $exe run $TitleExe --execute --console $Console 2>&1 |
-        ForEach-Object { if ($_ -is [System.Management.Automation.ErrorRecord]) { $_.Exception.Message } else { $_ } } |
-        Out-File -FilePath $logOut -Encoding utf8
-    $exitCode = $LASTEXITCODE
+    $proc = Start-Process -FilePath $exe -ArgumentList @("run", $TitleExe, "--execute", "--console", $Console) `
+        -WorkingDirectory $RepoRoot -NoNewWindow -PassThru -Wait `
+        -RedirectStandardOutput $logOut -RedirectStandardError $errLog
+    $exitCode = $proc.ExitCode
+    if ((Test-Path $errLog) -and ((Get-Item $errLog).Length -gt 0)) {
+        Get-Content $errLog -Raw | Add-Content -Path $logOut -Encoding utf8
+    }
+    if (Test-Path $errLog) { Remove-Item $errLog -Force -ErrorAction SilentlyContinue }
 } finally {
-    $ErrorActionPreference = "Stop"
-    Pop-Location
     foreach ($k in $envMap.Keys) {
         [Environment]::SetEnvironmentVariable($k, $savedEnv[$k], "Process")
     }

@@ -1,28 +1,39 @@
 param(
-    [ValidateSet("diag", "perf", "release")]
-    [string]$BuildProfile = "perf",
+    [ValidateSet("diag", "release")]
+    [string]$BuildProfile = "release",
+    [ValidateSet("native", "highfps")]
+    [string]$Mode = "native",
     [ValidateSet("series-x", "series-s")]
     [string]$Console = "series-x",
     [string]$DataRoot = "",
     [string]$TitleExe = "",
-    [string]$Output = "",
-    [switch]$AutoTune
+    [string]$ExeName = "nvictory.exe",
+    [switch]$Preload,
+    [switch]$DryRun
 )
 
+# PowerShell 5.1+ wrapper around `victory.exe play`.
+# Automatically reads `victory.toml` (`game_dir`, `data_dir`), copies `nvictory.exe` to
+# avoid NVIDIA's `victory.exe` driver profile stall, and discovers FidelityFX/Streamline folders.
 $ErrorActionPreference = "Stop"
 $RepoRoot = Split-Path -Parent $PSScriptRoot
-$exe = Join-Path $RepoRoot "target\$BuildProfile\victory.exe"
-if (-not (Test-Path $exe)) {
-    throw "Missing binary $exe"
+$baseExe = Join-Path $RepoRoot "target\$BuildProfile\victory.exe"
+if (-not (Test-Path $baseExe)) {
+    $buildHint = if ($BuildProfile -eq "diag") {
+        "cargo build --profile diag --locked -p victory --features diagnostics"
+    } else {
+        ".\scripts\build.ps1"
+    }
+    throw "Missing binary $baseExe. Build with: $buildHint"
 }
 
-$configPath = Join-Path $RepoRoot "victory.toml"
-$gameDir = $env:VICTORY_GAME_DIR
+$cfgGameDir = ""
 $cfgDataDir = ""
+$configPath = Join-Path $RepoRoot "victory.toml"
 if (Test-Path $configPath) {
     foreach ($line in Get-Content $configPath) {
-        if ([string]::IsNullOrWhiteSpace($gameDir) -and $line -match '^\s*game_dir\s*=\s*[''"](.+?)[''"]') {
-            $gameDir = $Matches[1]
+        if ([string]::IsNullOrWhiteSpace($cfgGameDir) -and $line -match '^\s*game_dir\s*=\s*[''"](.+?)[''"]') {
+            $cfgGameDir = $Matches[1]
         }
         if ([string]::IsNullOrWhiteSpace($cfgDataDir) -and $line -match '^\s*data_dir\s*=\s*[''"](.+?)[''"]') {
             $cfgDataDir = $Matches[1]
@@ -35,97 +46,95 @@ if ([string]::IsNullOrWhiteSpace($DataRoot)) {
         $DataRoot = $env:VICTORY_DATA_ROOT
     } elseif (-not [string]::IsNullOrWhiteSpace($cfgDataDir)) {
         $DataRoot = Split-Path -Parent $cfgDataDir
+    }
+}
+
+if ([string]::IsNullOrWhiteSpace($TitleExe) -and -not [string]::IsNullOrWhiteSpace($cfgGameDir) -and (Test-Path $cfgGameDir)) {
+    $cand = Join-Path $cfgGameDir "game_scarlett_master.exe"
+    if (Test-Path $cand) {
+        $TitleExe = $cand
     } else {
-        $DataRoot = Join-Path $RepoRoot ".victory_data"
+        $firstExe = Get-ChildItem -Path $cfgGameDir -Filter "*.exe" -File | Sort-Object Name | Select-Object -First 1
+        if ($null -ne $firstExe) {
+            $TitleExe = $firstExe.FullName
+        }
     }
 }
 
-if ([string]::IsNullOrWhiteSpace($TitleExe)) {
-    $TitleExe = $env:VICTORY_TITLE_EXE
-}
-if ([string]::IsNullOrWhiteSpace($TitleExe) -and -not [string]::IsNullOrWhiteSpace($gameDir) -and (Test-Path $gameDir)) {
-    $foundExe = Get-ChildItem -Path $gameDir -Filter "*.exe" -File | Select-Object -First 1
-    if ($null -ne $foundExe) { $TitleExe = $foundExe.FullName }
-}
-if ([string]::IsNullOrWhiteSpace($TitleExe) -or -not (Test-Path $TitleExe)) {
-    throw "Missing title executable. Configure game_dir in victory.toml or pass -TitleExe."
-}
-
-foreach ($sub in @("cache", "data", "tmp", "localappdata", "logs")) {
-    New-Item -ItemType Directory -Force -Path (Join-Path $DataRoot $sub) | Out-Null
+$exe = $baseExe
+if (-not [string]::IsNullOrWhiteSpace($ExeName) -and $ExeName -ne "victory.exe") {
+    $aliasExe = Join-Path $RepoRoot "target\$BuildProfile\$ExeName"
+    if (-not $DryRun) {
+        $srcItem = Get-Item $baseExe
+        $dstItem = Get-Item $aliasExe -ErrorAction SilentlyContinue
+        if ($null -eq $dstItem -or $dstItem.Length -ne $srcItem.Length -or $dstItem.LastWriteTimeUtc -lt $srcItem.LastWriteTimeUtc) {
+            Copy-Item -Path $baseExe -Destination $aliasExe -Force
+        }
+    }
+    $exe = $aliasExe
 }
 
-$envMap = @{
-    "TEMP"                        = (Join-Path $DataRoot "tmp")
-    "TMP"                         = (Join-Path $DataRoot "tmp")
-    "LOCALAPPDATA"                = (Join-Path $DataRoot "localappdata")
-    "VICTORY_CACHE_DIR"           = (Join-Path $DataRoot "cache")
-    "VICTORY_DATA_DIR"            = (Join-Path $DataRoot "data")
-    "VICTORY_CONFIG"              = (Join-Path $RepoRoot "victory.toml")
-    "VICTORY_GAME_DIR"            = (Split-Path -Parent $TitleExe)
-    "VICTORY_LOG"                 = "info"
-    "VICTORY_FPS_COUNTER"         = "1"
-    "VICTORY_PORT_CONSTANTS"      = "0"
-    "VICTORY_PORT_DESCRIPTORS"    = "1"
-    "VICTORY_PORT_DESCRIPTORS_CHECK" = "8"
-    "VICTORY_PORT_DESCRIPTORS_EVERY" = "16"
-    "VICTORY_HEAP_WORKER"         = "1"
-    "VICTORY_SETTLE_ROOM"         = "1"
-    "VICTORY_LOOKUP_CACHE"        = "1"
-    "VICTORY_LEVELS_ON_DEMAND"    = "1"
-    "VICTORY_ASYNC_SUBMIT"        = "1"
-    "VICTORY_QUEUE2"              = "3"
-    "VICTORY_WINDOW_UPLOAD"       = "1"
-    "VICTORY_TABLE_STAGES"        = "1"
-    "VICTORY_NEAR_WRITES"         = "1"
-    "VICTORY_HEAP_LOCKS"          = "1"
-    "VICTORY_CARD_CHANGED_LIST"   = "1"
-    "VICTORY_SYNC_BESIDE"         = "1"
-    "VICTORY_LIGHT_REFRESH"       = "1"
-    "VICTORY_INDIRECT_WINDOW"     = "1"
-    "VICTORY_TEXTURE_NO_WAIT"     = "1"
-    "VICTORY_MERGE_GAP"           = "64"
-    "VICTORY_MERGE_RUNS"          = "4096"
-    "VICTORY_STAGING_POOL"        = "1"
-    "VICTORY_COPY_PLAIN"          = "1"
-    "VICTORY_JOIN_PARTS"          = "1"
-    "VICTORY_BACK_OWN_VIEW"       = "1"
-    "VICTORY_INDIRECT_GATHER"     = "1"
-    "VICTORY_CARD_REHASH_RUNS"    = "1"
-    "VICTORY_CARD_WINDOWS_MB"     = "2048"
-    "VICTORY_CARD_BUFFERS_MIN_KB" = "64"
-    "VICTORY_CARD_BUFFERS_MB"     = "1280"
-    "VICTORY_TEXTURE_BACK"        = "1"
-    "VICTORY_CARD_HASH_LEN"       = "1"
-    "VICTORY_FILLS_PLAIN"         = "1"
-    "VICTORY_STEP_INDEX"          = "1"
-    "VICTORY_JOIN_COPIES"         = "1"
-    "VICTORY_CARD_SYNC_BATCH"     = "1"
-    "VICTORY_PARALLEL_REFRESH"    = "1"
-    "VICTORY_HEAP_PASS_MARKED"    = "1"
-    "VICTORY_LIST_REUSE"          = "1"
-    "VICTORY_REAPER"              = "1"
+$argsList = @("play")
+if (-not [string]::IsNullOrWhiteSpace($TitleExe)) {
+    $argsList += $TitleExe
 }
-if (-not [string]::IsNullOrWhiteSpace($Output)) {
-    $envMap["VICTORY_OUTPUT"] = $Output
-}
-if ($AutoTune) {
-    $tuned = & (Join-Path $PSScriptRoot "doctor.ps1") -AsHashtable
-    foreach ($k in $tuned.Keys) {
-        $envMap[$k] = $tuned[$k]
+if ($Mode -eq "highfps") {
+    $argsList += @("--series-s", "--dlss", "performance", "--framegen", "2", "--fg-type", "fsr", "--texture-max", "1024", "--set", "VICTORY_TEARING=0")
+} else {
+    if ($Console -eq "series-s") {
+        $argsList += "--series-s"
+    } else {
+        $argsList += @("--res", "4k", "--dlss", "off")
     }
 }
-
-$savedEnv = @{}
-foreach ($k in $envMap.Keys) {
-    $savedEnv[$k] = [Environment]::GetEnvironmentVariable($k, "Process")
-    [Environment]::SetEnvironmentVariable($k, $envMap[$k], "Process")
+if ($Preload) {
+    $argsList += "--preload"
 }
 
+$savedCache = [Environment]::GetEnvironmentVariable("VICTORY_CACHE_DIR", "Process")
+$savedData = [Environment]::GetEnvironmentVariable("VICTORY_DATA_DIR", "Process")
+$savedFsr = [Environment]::GetEnvironmentVariable("VICTORY_FIDELITYFX_DIR", "Process")
+$savedSl = [Environment]::GetEnvironmentVariable("VICTORY_STREAMLINE_DIR", "Process")
+$setFsr = $false
+$setSl = $false
 try {
-    & $exe run $TitleExe --execute --console $Console
+    if (-not [string]::IsNullOrWhiteSpace($DataRoot)) {
+        $cacheDir = Join-Path $DataRoot "cache"
+        $dataDir = Join-Path $DataRoot "data"
+        [Environment]::SetEnvironmentVariable("VICTORY_CACHE_DIR", $cacheDir, "Process")
+        [Environment]::SetEnvironmentVariable("VICTORY_DATA_DIR", $dataDir, "Process")
+        $fsrDir = Join-Path $DataRoot "fidelityfx"
+        if ([string]::IsNullOrWhiteSpace($savedFsr) -and (Test-Path $fsrDir)) {
+            [Environment]::SetEnvironmentVariable("VICTORY_FIDELITYFX_DIR", $fsrDir, "Process")
+            $setFsr = $true
+        }
+        $slDir = Join-Path $DataRoot "streamline\bin\x64"
+        if ([string]::IsNullOrWhiteSpace($savedSl) -and (Test-Path (Join-Path $slDir "sl.interposer.dll"))) {
+            [Environment]::SetEnvironmentVariable("VICTORY_STREAMLINE_DIR", $slDir, "Process")
+            $setSl = $true
+        }
+    }
+
+    if ($DryRun) {
+        Write-Host ("[run] exe     : {0}" -f $exe)
+        Write-Host ("[run] args    : {0}" -f ($argsList -join " "))
+        Write-Host ("[run] cache   : {0}" -f $env:VICTORY_CACHE_DIR)
+        Write-Host ("[run] data    : {0}" -f $env:VICTORY_DATA_DIR)
+        Write-Host ("[run] fsr_dir : {0}" -f $env:VICTORY_FIDELITYFX_DIR)
+        Write-Host ("[run] sl_dir  : {0}" -f $env:VICTORY_STREAMLINE_DIR)
+        return
+    }
+
+    & $exe @argsList
 } finally {
-    foreach ($k in $envMap.Keys) {
-        [Environment]::SetEnvironmentVariable($k, $savedEnv[$k], "Process")
+    if (-not [string]::IsNullOrWhiteSpace($DataRoot)) {
+        [Environment]::SetEnvironmentVariable("VICTORY_CACHE_DIR", $savedCache, "Process")
+        [Environment]::SetEnvironmentVariable("VICTORY_DATA_DIR", $savedData, "Process")
+    }
+    if ($setFsr) {
+        [Environment]::SetEnvironmentVariable("VICTORY_FIDELITYFX_DIR", $savedFsr, "Process")
+    }
+    if ($setSl) {
+        [Environment]::SetEnvironmentVariable("VICTORY_STREAMLINE_DIR", $savedSl, "Process")
     }
 }

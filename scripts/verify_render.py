@@ -36,10 +36,16 @@ def analyze_image(path: str) -> dict:
         if r > 220 and g < 40 and b > 220:
             magenta_px += 1
 
-    # Check 16x16 all-zero tiles (NaN/unrendered blocks)
+    # Check 16x16 all-zero tiles (NaN/unrendered blocks), both full-frame and
+    # interior-only (excluding top/bottom 12% so 2.39:1 cinematic letterbox bars
+    # do not trigger false positives).
     bw, bh = w // 16, h // 16
     zero_tiles = 0
     total_tiles = max(1, bw * bh)
+    y_lo = max(0, int(round(bh * 0.12)))
+    y_hi = min(bh, int(round(bh * 0.88)))
+    interior_zero_tiles = 0
+    interior_total_tiles = max(1, bw * max(1, y_hi - y_lo))
     for ty in range(bh):
         for tx in range(bw):
             all_zero = True
@@ -54,6 +60,8 @@ def analyze_image(path: str) -> dict:
                     break
             if all_zero:
                 zero_tiles += 1
+                if y_lo <= ty < y_hi:
+                    interior_zero_tiles += 1
 
     lumas_sorted = sorted(lumas)
     return {
@@ -66,6 +74,7 @@ def analyze_image(path: str) -> dict:
         "p95_luma": round(lumas_sorted[int(0.95 * (n - 1))], 2),
         "black_ratio": round(black_px / n, 4),
         "zero_tile_ratio": round(zero_tiles / total_tiles, 4),
+        "interior_zero_tile_ratio": round(interior_zero_tiles / interior_total_tiles, 4),
         "magenta_ratio": round(magenta_px / n, 5),
     }
 
@@ -139,7 +148,7 @@ def main() -> int:
         if (
             info.get("magenta_ratio", 0.0) > args.max_magenta
             or info.get("black_ratio", 0.0) > args.max_black
-            or info.get("zero_tile_ratio", 0.0) > args.max_zero_tiles
+            or info.get("interior_zero_tile_ratio", info.get("zero_tile_ratio", 0.0)) > args.max_zero_tiles
         ):
             info["corrupt"] = True
             passed = False

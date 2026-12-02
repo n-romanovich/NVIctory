@@ -72,15 +72,17 @@ if (Test-Path $cfgPath) {
     Write-Host "[WARN] Config   : victory.toml missing (copy victory.example.toml to victory.toml)"
 }
 
-$perfExe = Join-Path $RepoRoot "target\perf\victory.exe"
-if (Test-Path $perfExe) {
-    Write-Host "[OK]   Binary   : target\perf\victory.exe present"
+$releaseExe = Join-Path $RepoRoot "target\release\victory.exe"
+if (Test-Path $releaseExe) {
+    Write-Host "[OK]   Binary   : target\release\victory.exe present"
 } else {
-    Write-Host "[WARN] Binary   : target\perf\victory.exe not built yet (cargo build --profile perf --locked -p victory)"
+    Write-Host "[WARN] Binary   : target\release\victory.exe not built yet (run .\scripts\build.ps1)"
 }
 
 Write-Host ""
-Write-Host "Recommended auto-tune environment:"
-foreach ($k in ($tuneMap.Keys | Sort-Object)) {
-    Write-Host ("  {0} = {1}" -f $k, $tuneMap[$k])
-}
+Write-Host "Recommended launch commands:"
+Write-Host "  GUI Launcher       : .\target\release\victory.exe launcher (or double-click victory.exe)"
+Write-Host "  Native 4K (no FG)  : .\scripts\run.ps1"
+Write-Host "  High-FPS (FSR3 FG) : .\scripts\run.ps1 -Mode highfps"
+Write-Host "  Green HUD counter  : VICTORY_FPS_COUNTER=1 (all, default) | fps (FPS only) | 0 (off)"
+Write-Host "  In-game menus      : F1 = Settings, F3 = Live Stats"

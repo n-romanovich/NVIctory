@@ -1,7 +1,7 @@
 param(
     [string]$Log = "",
     [int]$Jobs = 6,
-    [string]$BuildProfile = "perf",
+    [string]$BuildProfile = "release",
     [string]$DataRoot = ""
 )
 

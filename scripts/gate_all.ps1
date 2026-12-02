@@ -1,5 +1,5 @@
 param(
-    [ValidateSet("diag", "perf", "release")]
+    [ValidateSet("diag", "release")]
     [string]$BuildProfile = "diag",
     [string]$Label = "gate",
     [string]$GoldenDir = "",
@@ -46,7 +46,11 @@ try {
     if ($RunG2) {
         Write-Host "=== G2: Offline Shader Translation & Pipeline Validation ==="
         if (-not $SkipBuild) {
-            Invoke-VcvarsCargo "cargo build --profile $BuildProfile -p victory $(if ($BuildProfile -eq 'diag') { '--features diagnostics' })"
+            if ($BuildProfile -eq 'diag') {
+                Invoke-VcvarsCargo "cargo build --profile diag -p victory --features diagnostics"
+            } else {
+                Invoke-VcvarsCargo "cargo build --release -p victory"
+            }
         }
         $exe = Join-Path $RepoRoot "target\$BuildProfile\victory.exe"
         $env:VICTORY_HOST_MAX_WAVE = "32"

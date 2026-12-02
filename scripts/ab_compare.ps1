@@ -3,7 +3,7 @@ param(
     [hashtable]$EnvA = @{},
     [string]$LabelB = "ab_cand",
     [hashtable]$EnvB = @{},
-    [string]$BuildProfile = "perf",
+    [string]$BuildProfile = "release",
     [double]$BenchSecs = 15,
     [double]$WaitWorldSecs = 60,
     [int]$MaxSecs = 300,
