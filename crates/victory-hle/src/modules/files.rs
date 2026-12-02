@@ -18,11 +18,8 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 
-use windows_sys::Win32::Foundation::GENERIC_READ;
 use windows_sys::Win32::Globalization::{CP_ACP, MultiByteToWideChar};
-use windows_sys::Win32::Storage::FileSystem::{
-    FILE_FLAG_NO_BUFFERING, FILE_FLAG_OVERLAPPED, GetLogicalDrives,
-};
+use windows_sys::Win32::Storage::FileSystem::GetLogicalDrives;
 
 use crate::{HleExport, HleModule, hle_export};
 
@@ -86,8 +83,15 @@ pub fn mount_at(letter: char, root: &Path) {
 }
 
 /// `root` as UTF-16, absolute, without trailing separators (a drive root
-/// keeps its own).
+/// keeps its own). An empty root is the current directory, as it is to a
+/// path joined to it: it is the title's folder when the title is run by its
+/// file name alone (`victory run game.exe`).
 fn root_wide(root: &Path) -> Vec<u16> {
+    let root = if root.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        root
+    };
     let root = std::path::absolute(root).unwrap_or_else(|_| root.to_owned());
     let mut wide: Vec<u16> = root.as_os_str().encode_wide().collect();
     while wide.len() > 3 && wide.last().is_some_and(|c| SEPARATORS.contains(c)) {
@@ -272,19 +276,9 @@ pub extern "system" fn CreateFileW(
         share,
         security,
         disposition,
-        flags & !dropped_flags(access, flags),
+        flags,
         template,
     )
-}
-
-/// Drops `FILE_FLAG_NO_BUFFERING` for synchronous read-only opens so pack
-/// reads use the host OS page cache across restarts.
-fn dropped_flags(access: u32, flags: u32) -> u32 {
-    if access == GENERIC_READ && flags & FILE_FLAG_OVERLAPPED == 0 {
-        FILE_FLAG_NO_BUFFERING
-    } else {
-        0
-    }
 }
 
 pub extern "system" fn CreateFileA(
@@ -532,10 +526,7 @@ pub extern "C" fn _wfsopen(path: *const u16, mode: *const u16, share: i32) -> Fi
 // fail there instead of faulting into its handler; the title's
 // synchronous reads (title+0x313fc0) read straight into 4 KiB-aligned
 // destinations and retry a failed `ReadFile` forever. So the destination
-// is opened first. A block guarded again before the kernel writes it (the
-// guard over all the views of a page protects other views from other
-// threads) fails that `ReadFile`, and the title's retry opens it again;
-// `fread` has no such retry and reads beside instead (see there).
+// is opened first, and not guarded again before the call is done.
 
 pub extern "system" fn ReadFile(
     file: *mut c_void,
@@ -544,10 +535,31 @@ pub extern "system" fn ReadFile(
     read: *mut u32,
     overlapped: *mut c_void,
 ) -> i32 {
-    victory_gpu::kernel_will_write(buffer as usize, len as usize);
-    host!("kernel32.dll", "ReadFile": extern "system" fn(*mut c_void, *mut u8, u32, *mut u32, *mut c_void) -> i32)(
+    let writing = victory_gpu::kernel_writing(buffer as usize, len as usize);
+    let done = host!("kernel32.dll", "ReadFile": extern "system" fn(*mut c_void, *mut u8, u32, *mut u32, *mut c_void) -> i32)(
         file, buffer, len, read, overlapped,
-    )
+    );
+    // The call's error is the title's to ask for.
+    // SAFETY: plain calls.
+    let error = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+    // shortcut: a read that goes on after the call (overlapped) is written
+    // into pages the kernel has locked by now: it lands all the same, but a
+    // refresh that guards its blocks before it does will not see it.
+    if done == 0 && error == windows_sys::Win32::Foundation::ERROR_IO_PENDING {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| tracing::info!(len, "ReadFile: a read of the title's goes on after the call"));
+    }
+    if done == 0 && error == windows_sys::Win32::Foundation::ERROR_NOACCESS {
+        static FAILED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = FAILED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if n.is_power_of_two() {
+            tracing::warn!(n, buffer = format_args!("{buffer:p}"), len, "ReadFile: the title's buffer could not be written");
+        }
+    }
+    drop(writing);
+    // SAFETY: as above.
+    unsafe { windows_sys::Win32::Foundation::SetLastError(error) };
+    done
 }
 
 /// The host CRT reads large requests straight into the caller's buffer
@@ -558,30 +570,10 @@ pub extern "system" fn ReadFile(
 /// own writes. Returns the items read, as the CRT does; the bytes of a
 /// partial last item are copied too, as the CRT leaves them.
 pub extern "C" fn fread(buffer: *mut u8, size: usize, count: usize, stream: File) -> usize {
-    let read = host!("ucrtbase.dll", "fread": extern "C" fn(*mut u8, usize, usize, File) -> usize);
-    let total = size.saturating_mul(count);
-    if buffer.is_null() || total == 0 {
-        // The CRT's own checks and answer (EINVAL, or nothing to read).
-        return read(buffer, size, count, stream);
-    }
-    const CHUNK: usize = 1 << 20;
-    let mut beside = vec![0u8; total.min(CHUNK)];
-    let mut done = 0;
-    while done < total {
-        let want = (total - done).min(CHUNK);
-        let n = read(beside.as_mut_ptr(), 1, want, stream);
-        if n > 0 {
-            victory_gpu::kernel_will_write(buffer as usize + done, n);
-            // SAFETY: the caller's buffer holds `size * count` bytes, and
-            // `done + n` is at most that.
-            unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), buffer.add(done), n) };
-            done += n;
-        }
-        if n < want {
-            break;
-        }
-    }
-    done / size
+    let _writing = victory_gpu::kernel_writing(buffer as usize, size.saturating_mul(count));
+    host!("ucrtbase.dll", "fread": extern "C" fn(*mut u8, usize, usize, File) -> usize)(
+        buffer, size, count, stream,
+    )
 }
 
 pub extern "C" fn fopen(path: *const c_char, mode: *const c_char) -> File {
@@ -880,6 +872,17 @@ mod tests {
         );
     }
 
+    /// A title run by its file name alone has an empty folder: the drive
+    /// over it is the current directory, not the current drive's root.
+    #[test]
+    fn an_empty_root_is_the_current_directory() {
+        let letter = mount(Path::new("")).unwrap();
+        let path = format!(r"{letter}:\a.rpf");
+        let host = translate(&w(&path)[..path.len()]).map(|v| text(&v));
+        let cwd = std::env::current_dir().unwrap();
+        assert_eq!(host, Some(cwd.join("a.rpf").display().to_string()));
+    }
+
     #[test]
     fn long_title_paths_work_on_the_host() {
         let dir = tempfile::tempdir().unwrap();
@@ -1013,101 +1016,5 @@ mod tests {
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(names, ["present.txt"]);
-    }
-
-    /// A file of ten bytes.
-    fn ten_bytes() -> (tempfile::TempDir, std::path::PathBuf) {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("data.bin");
-        std::fs::write(&path, b"0123456789").unwrap();
-        (dir, path)
-    }
-
-    fn unaligned_read_of_an_unbuffered_open(access: u32) -> Option<Vec<u8>> {
-        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, OPEN_EXISTING};
-        let (_dir, path) = ten_bytes();
-        let null = std::ptr::null_mut();
-        unaligned_read(CreateFileW(
-            w(&path.to_string_lossy()).as_ptr(),
-            access,
-            FILE_SHARE_READ,
-            null,
-            OPEN_EXISTING,
-            FILE_FLAG_NO_BUFFERING,
-            null,
-        ))
-    }
-
-    fn unaligned_read(handle: Handle) -> Option<Vec<u8>> {
-        assert_ne!(handle as isize, -1);
-        let (mut out, mut n) = ([0u8; 10], 0);
-        let ok = ReadFile(handle, out.as_mut_ptr(), 10, &mut n, std::ptr::null_mut());
-        host!("kernel32.dll", "CloseHandle": extern "system" fn(Handle) -> i32)(handle);
-        (ok != 0).then(|| out[..usize::try_from(n).unwrap()].to_vec())
-    }
-
-    #[test]
-    fn a_read_only_unbuffered_open_accepts_an_unaligned_read() {
-        let read = unaligned_read_of_an_unbuffered_open(GENERIC_READ);
-        assert_eq!(read.as_deref(), Some(&b"0123456789"[..]));
-    }
-
-    #[test]
-    fn an_unbuffered_open_by_a_narrow_path_stays_unbuffered() {
-        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, OPEN_EXISTING};
-        let (_dir, path) = ten_bytes();
-        let narrow_path = std::ffi::CString::new(path.to_string_lossy().as_bytes()).unwrap();
-        let null = std::ptr::null_mut();
-
-        let read = unaligned_read(CreateFileA(
-            narrow_path.as_ptr(),
-            GENERIC_READ,
-            FILE_SHARE_READ,
-            null,
-            OPEN_EXISTING,
-            FILE_FLAG_NO_BUFFERING,
-            null,
-        ));
-
-        assert_eq!(read, None);
-    }
-
-    #[test]
-    fn an_overlapped_unbuffered_open_stays_unbuffered() {
-        use windows_sys::Win32::Foundation::ERROR_INVALID_PARAMETER;
-        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, OPEN_EXISTING};
-        use windows_sys::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
-        let (_dir, path) = ten_bytes();
-        let null = std::ptr::null_mut();
-        let handle = CreateFileW(
-            w(&path.to_string_lossy()).as_ptr(),
-            GENERIC_READ,
-            FILE_SHARE_READ,
-            null,
-            OPEN_EXISTING,
-            FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED,
-            null,
-        );
-        assert_ne!(handle as isize, -1);
-        let (mut out, mut overlapped, mut n) = ([0u8; 10], OVERLAPPED::default(), 0);
-        let overlapped = &raw mut overlapped;
-
-        let done = ReadFile(handle, out.as_mut_ptr(), 10, null.cast(), overlapped.cast());
-        let error = std::io::Error::last_os_error().raw_os_error();
-
-        const ERROR_IO_PENDING: i32 = 997;
-        if done != 0 || error == Some(ERROR_IO_PENDING) {
-            // SAFETY: a live handle and the read that started on `overlapped`.
-            unsafe { GetOverlappedResult(handle, overlapped, &mut n, 1) };
-        }
-        host!("kernel32.dll", "CloseHandle": extern "system" fn(Handle) -> i32)(handle);
-        assert_eq!((done, error), (0, Some(ERROR_INVALID_PARAMETER as i32)));
-    }
-
-    #[test]
-    fn an_unbuffered_open_for_writing_stays_unbuffered() {
-        use windows_sys::Win32::Foundation::GENERIC_WRITE;
-        let read = unaligned_read_of_an_unbuffered_open(GENERIC_READ | GENERIC_WRITE);
-        assert_eq!(read, None);
     }
 }

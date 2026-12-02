@@ -7,7 +7,7 @@
 // API would trust.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::ffi::{CStr, c_void};
+use std::ffi::{CStr, c_char, c_void};
 
 use crate::{HleModule, HostPolicy, hle_export, registry, runtime};
 
@@ -52,10 +52,7 @@ pub extern "system" fn GetModuleFileNameW(module: *mut c_void, out: *mut u16, si
         return host::get_module_file_name_w(module, out, size);
     };
     let wide: Vec<u16> = path.encode_utf16().collect();
-    // SAFETY: the title passes a buffer of `size` characters.
-    copy_truncated(&wide, unsafe {
-        std::slice::from_raw_parts_mut(out, size as usize)
-    })
+    copy_truncated(&wide, title_buffer(out, size))
 }
 
 /// See [`GetModuleFileNameW`].
@@ -63,10 +60,18 @@ pub extern "system" fn GetModuleFileNameA(module: *mut c_void, out: *mut u8, siz
     let Some(path) = title_path(module) else {
         return host::get_module_file_name_a(module, out, size);
     };
-    // SAFETY: the title passes a buffer of `size` bytes.
-    copy_truncated(path.as_bytes(), unsafe {
-        std::slice::from_raw_parts_mut(out, size as usize)
-    })
+    copy_truncated(path.as_bytes(), title_buffer(out, size))
+}
+
+/// The title's buffer of `size` elements; none for a null pointer (a slice
+/// may not start at null, even an empty one, so `(NULL, 0)` would be
+/// undefined behaviour).
+fn title_buffer<'a, T>(out: *mut T, size: u32) -> &'a mut [T] {
+    if out.is_null() {
+        return &mut [];
+    }
+    // SAFETY: the title passes a buffer of `size` elements.
+    unsafe { std::slice::from_raw_parts_mut(out, size as usize) }
 }
 
 fn title_path(module: *mut c_void) -> Option<String> {
@@ -80,7 +85,8 @@ fn title_path(module: *mut c_void) -> Option<String> {
 
 /// `GetModuleFileName`'s contract: copy with a NUL; if it does not fit,
 /// truncate to the buffer, report `ERROR_INSUFFICIENT_BUFFER` and return
-/// the buffer size.
+/// the buffer size. A name that fits clears the last error, as the host
+/// does: titles tell a truncated name from a whole one by it.
 fn copy_truncated<T: Copy + Default>(text: &[T], out: &mut [T]) -> u32 {
     let Some(room) = out.len().checked_sub(1) else {
         host::set_last_error(ERROR_INSUFFICIENT_BUFFER);
@@ -93,8 +99,11 @@ fn copy_truncated<T: Copy + Default>(text: &[T], out: &mut [T]) -> u32 {
         host::set_last_error(ERROR_INSUFFICIENT_BUFFER);
         return out.len() as u32;
     }
+    host::set_last_error(ERROR_SUCCESS);
     n as u32
 }
+
+const ERROR_SUCCESS: u32 = 0;
 
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 
@@ -350,146 +359,185 @@ fn refuse(file: &str) {
 
 const ERROR_MOD_NOT_FOUND: u32 = 126;
 
-/// Monotonic frame-paced virtual clock for the title's `QueryPerformanceCounter`
-/// and `GetTickCount{64}` imports (`VICTORY_FRAME_CLOCK=0` disables it).
-///
-/// At >= 30 FPS (`<= 33.3 ms/frame`) or before rendering begins (`frame == 0`),
-/// the clock advances 1:1 with real wall-clock time. When a heavy streaming frame
-/// exceeds 33.3 ms (e.g. 700-1,000 ms during initial cutscene world entry), time
-/// beyond 33.3 ms advances at 1/25th speed so the engine's frame-budgeted
-/// streamer receives ~15x more frames before cutscene camera cuts without ever
-/// deadlocking spin-waits or timeouts.
-mod frame_clock {
-    use std::sync::{Mutex, OnceLock};
+/// The title's argument list: the program, then what was given after `--`.
+/// The host's own would be ours (`victory run <exe> ...`), and the title
+/// looks at fixed places in it (`-skipToIIS` only as the first argument).
+struct TitleArgv {
+    count: std::cell::UnsafeCell<i32>,
+    list: std::cell::UnsafeCell<*mut *mut c_char>,
+}
 
-    const FAST_BUDGET_DIV: i64 = 30; // 33.3 ms (30 FPS) 1:1 budget per frame
-    const SLOW_DIVISOR: i64 = 25;
+// SAFETY: never written here after it was made; the title's C runtime start
+// reads it once, on one thread.
+unsafe impl Send for TitleArgv {}
+// SAFETY: as above.
+unsafe impl Sync for TitleArgv {}
 
-    struct State {
-        freq: i64,
-        last_real: i64,
-        last_virt: i64,
-        tick64_base: u64,
-        frame: u64,
-        frame_real_spent: i64,
-        slow_rem: i64,
-    }
-
-    impl State {
-        fn new(freq: i64, now_qpc: i64, now_tick64: u64) -> Self {
-            let freq = freq.max(1);
-            let qpc_ms = ((i128::from(now_qpc) * 1000) / i128::from(freq)) as i64;
-            Self {
-                freq,
-                last_real: now_qpc,
-                last_virt: now_qpc,
-                tick64_base: now_tick64.wrapping_sub(qpc_ms as u64),
-                frame: 0,
-                frame_real_spent: 0,
-                slow_rem: 0,
-            }
-        }
-
-        fn advance(&mut self, now_qpc: i64, cur_frame: u64, enabled: bool) -> i64 {
-            let real_dt = (now_qpc - self.last_real).max(0);
-            self.last_real = now_qpc;
-            if !enabled || cur_frame == 0 {
-                self.last_virt = self.last_virt.saturating_add(real_dt);
-                return self.last_virt;
-            }
-            if cur_frame != self.frame {
-                self.frame = cur_frame;
-                self.frame_real_spent = 0;
-            }
-            let fast_budget = (self.freq / FAST_BUDGET_DIV).max(1);
-            let fast_part = (fast_budget - self.frame_real_spent).max(0).min(real_dt);
-            let slow_part = real_dt - fast_part;
-            self.frame_real_spent = self.frame_real_spent.saturating_add(real_dt);
-            let total_slow = self.slow_rem.saturating_add(slow_part);
-            let slow_adv = total_slow / SLOW_DIVISOR;
-            self.slow_rem = total_slow % SLOW_DIVISOR;
-            self.last_virt = self.last_virt.saturating_add(fast_part + slow_adv);
-            self.last_virt
-        }
-
-        fn tick64(&mut self, now_qpc: i64, cur_frame: u64, enabled: bool) -> u64 {
-            let v = self.advance(now_qpc, cur_frame, enabled);
-            let ms = ((i128::from(v) * 1000) / i128::from(self.freq)) as u64;
-            self.tick64_base.wrapping_add(ms)
-        }
-    }
-
-    fn enabled() -> bool {
-        static ON: OnceLock<bool> = OnceLock::new();
-        *ON.get_or_init(|| std::env::var_os("VICTORY_FRAME_CLOCK").is_none_or(|v| v != "0"))
-    }
-
-    fn state() -> &'static Mutex<State> {
-        static STATE: OnceLock<Mutex<State>> = OnceLock::new();
-        STATE.get_or_init(|| {
-            let (freq, now_qpc, now_tick64) = super::host::raw_clock();
-            Mutex::new(State::new(freq, now_qpc, now_tick64))
-        })
-    }
-
-    pub(super) fn qpc() -> i64 {
-        let (_, now_qpc, _) = super::host::raw_clock();
-        let cur_frame = victory_gpu::frame::current();
-        state()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .advance(now_qpc, cur_frame, enabled())
-    }
-
-    pub(super) fn tick64() -> u64 {
-        let (_, now_qpc, _) = super::host::raw_clock();
-        let cur_frame = victory_gpu::frame::current();
-        state()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .tick64(now_qpc, cur_frame, enabled())
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-
-        #[test]
-        fn frame_clock_is_realtime_fast_and_monotonic_slow() {
-            let freq = 10_000_000i64; // 10 MHz
-            let mut st = State::new(freq, 100 * freq, 50_000);
-            // Pre-render (frame 0): exact 1:1.
-            assert_eq!(st.advance(101 * freq, 0, true), 101 * freq);
-            // Frame 1 with 20 ms (< 33.3 ms budget): exact 1:1.
-            let dt_20ms = freq * 20 / 1000;
-            assert_eq!(st.advance(101 * freq + dt_20ms, 1, true), 101 * freq + dt_20ms);
-            // Same frame 1 stretches to 1,000 ms total: 33.3 ms fast + remainder/25 slow.
-            let t_end = st.advance(102 * freq, 1, true);
-            let fast = freq / FAST_BUDGET_DIV;
-            let expected_adv = fast + ((freq - fast) / SLOW_DIVISOR);
-            assert_eq!(t_end - 101 * freq, expected_adv);
-            // Next frame 2 resets the fast budget and stays strictly monotonic.
-            let t_next = st.advance(102 * freq + dt_20ms, 2, true);
-            assert_eq!(t_next - t_end, dt_20ms);
-        }
+/// Kept for the whole run: the title holds on to the pointers.
+fn title_argv(program: &str, args: &[String]) -> TitleArgv {
+    let list: Vec<*mut c_char> = std::iter::once(program)
+        .chain(args.iter().map(String::as_str))
+        .filter_map(|a| std::ffi::CString::new(a).ok())
+        .map(std::ffi::CString::into_raw)
+        .collect();
+    let count = list.len() as i32;
+    // `argv[argc]` is null.
+    let list: Box<[*mut c_char]> = list.into_iter().chain(Some(std::ptr::null_mut())).collect();
+    TitleArgv {
+        count: count.into(),
+        list: Box::leak(list).as_mut_ptr().into(),
     }
 }
 
-pub extern "system" fn QueryPerformanceCounter(out: *mut i64) -> i32 {
-    if out.is_null() {
+fn argv() -> &'static TitleArgv {
+    static ARGV: std::sync::OnceLock<TitleArgv> = std::sync::OnceLock::new();
+    ARGV.get_or_init(|| {
+        // The program's name stays what the host says (as it was before).
+        let program = std::env::args_os().next().unwrap_or_default();
+        let args = runtime::title_args();
+        tracing::info!(?args, "the title's arguments");
+        title_argv(&program.to_string_lossy(), args)
+    })
+}
+
+/// See [`TitleArgv`].
+pub extern "C" fn __p___argc() -> *mut i32 {
+    argv().count.get()
+}
+
+/// See [`TitleArgv`].
+pub extern "C" fn __p___argv() -> *mut *mut *mut c_char {
+    argv().list.get()
+}
+
+/// The title's thread priorities, but for the lowest two, which become
+/// "below normal". Six of the title's threads run at "idle", the streaming
+/// pager's among them; on the console they have what the rest of the title
+/// leaves of its cores. A PC's processors are also wanted by other programs
+/// and by our own workers (sixteen when pipelines are made): with every
+/// one of them busy such a thread ran once in four seconds or so, when the
+/// host's scheduler took pity, and the loading that waits for it with it
+/// (run stream-3: loads seen to be done 1.1 s late on average, 4.8 s at
+/// worst). `VICTORY_TITLE_PRIORITIES=0`: as the title sets them.
+fn title_priority(asked: i32) -> i32 {
+    const IDLE: i32 = -15;
+    const LOWEST: i32 = -2;
+    const BELOW_NORMAL: i32 = -1;
+    match asked {
+        IDLE..=LOWEST => BELOW_NORMAL,
+        other => other,
+    }
+}
+
+/// [`title_priority`].
+pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
+    static AS_SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let as_set = *AS_SET.get_or_init(|| std::env::var_os("VICTORY_TITLE_PRIORITIES").is_some_and(|v| v == "0"));
+    let priority = if as_set { priority } else { title_priority(priority) };
+    // SAFETY: the title passes a thread handle.
+    unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(thread, priority) }
+}
+
+/// `GROUP_AFFINITY`: processors of one group, a bit each.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct GroupAffinity {
+    mask: usize,
+    group: u16,
+    reserved: [u16; 3],
+}
+
+/// Where the title's threads run, if the start says so.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum TitleCpus {
+    /// On the processors the title asks for.
+    AsAsked,
+    /// On any: what the title asks for is not passed on.
+    All,
+    /// On these (first, how many): the title's processor `n` is the `n`th of them.
+    From(u32, u32),
+    /// The title's processor `n` is processor `2n`: where two processors
+    /// next to each other are one core's two threads, a core to each.
+    Even,
+}
+
+/// `VICTORY_TITLE_CPUS=<first>-<last>` or `all`; anything else: as asked.
+fn parse_title_cpus(set: &str) -> TitleCpus {
+    let set = set.trim();
+    if set == "all" {
+        return TitleCpus::All;
+    }
+    if set == "even" {
+        return TitleCpus::Even;
+    }
+    let range = set.split_once('-').and_then(|(a, b)| Some((a.trim().parse::<u32>().ok()?, b.trim().parse::<u32>().ok()?)));
+    match range {
+        Some((first, last)) if first <= last && last < usize::BITS => TitleCpus::From(first, last - first + 1),
+        _ => TitleCpus::AsAsked,
+    }
+}
+
+/// The processors `asked` for, moved to the `n` processors from `first`.
+fn moved(asked: usize, first: u32, n: u32) -> usize {
+    (0..usize::BITS).filter(|bit| asked >> bit & 1 != 0).fold(0, |mask, bit| mask | 1 << (first + bit % n))
+}
+
+/// The processors `asked` for, each moved to twice its number (those past
+/// half the word are left out; none left: as asked).
+fn spread(asked: usize) -> usize {
+    let mask = (0..usize::BITS / 2).filter(|bit| asked >> bit & 1 != 0).fold(0, |mask, bit| mask | 1 << (2 * bit));
+    if mask == 0 { asked } else { mask }
+}
+
+/// The title keeps each of its threads to processors it names by number,
+/// those of the console: 0 to 15. On a PC of more processors, or of two
+/// kinds, those are whichever the system numbers so (on a Ryzen 9 9950X3D the
+/// die with the large cache). `VICTORY_TITLE_CPUS=<first>-<last>` moves what
+/// it asks for to those processors, `VICTORY_TITLE_CPUS=all` leaves its
+/// threads where the system puts them, `VICTORY_TITLE_CPUS=even` gives each of
+/// the title's sixteen processors a core of its own (processor `2n` for its
+/// `n`); unset: as the title asks.
+pub extern "system" fn SetThreadGroupAffinity(thread: *mut c_void, affinity: *const GroupAffinity, previous: *mut GroupAffinity) -> i32 {
+    #[cfg(windows)]
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        #[link_name = "SetThreadGroupAffinity"]
+        fn host(thread: *mut c_void, affinity: *const GroupAffinity, previous: *mut GroupAffinity) -> i32;
+    }
+    static CPUS: std::sync::OnceLock<TitleCpus> = std::sync::OnceLock::new();
+    let cpus = *CPUS.get_or_init(|| {
+        let asked = std::env::var("VICTORY_TITLE_CPUS").unwrap_or_default();
+        let cpus = parse_title_cpus(&asked);
+        if cpus != TitleCpus::AsAsked {
+            tracing::info!(asked, ?cpus, "the title's threads do not run on the processors it asks for (VICTORY_TITLE_CPUS)");
+        }
+        cpus
+    });
+    if affinity.is_null() {
         return 0;
     }
-    // SAFETY: title passes a valid output pointer for `LARGE_INTEGER`.
-    unsafe { out.write_unaligned(frame_clock::qpc()) };
-    1
-}
-
-pub extern "system" fn GetTickCount64() -> u64 {
-    frame_clock::tick64()
-}
-
-pub extern "system" fn GetTickCount() -> u32 {
-    frame_clock::tick64() as u32
+    // SAFETY: the title's record, read once.
+    let mut wanted = unsafe { *affinity };
+    match cpus {
+        TitleCpus::AsAsked => {}
+        TitleCpus::All => {
+            if !previous.is_null() {
+                // SAFETY: the title's room for the answer.
+                unsafe { *previous = wanted };
+            }
+            return 1;
+        }
+        TitleCpus::From(first, n) => wanted.mask = moved(wanted.mask, first, n),
+        TitleCpus::Even => wanted.mask = spread(wanted.mask),
+    }
+    #[cfg(windows)]
+    // SAFETY: the title's thread handle, a record of ours, the title's room for the answer.
+    return unsafe { host(thread, &wanted, previous) };
+    #[cfg(not(windows))]
+    {
+        let _ = (thread, wanted);
+        0
+    }
 }
 
 pub(crate) fn module() -> HleModule {
@@ -502,11 +550,11 @@ pub(crate) fn module() -> HleModule {
             "api-ms-win-core-processthreads-*",
             "api-ms-win-core-debug-*",
             "api-ms-win-core-errorhandling-*",
-            "api-ms-win-core-profile-*",
-            "api-ms-win-core-sysinfo-*",
             "api-ms-win-crt-runtime-*",
         ],
         exports: vec![
+            hle_export!(__p___argc),
+            hle_export!(__p___argv),
             hle_export!(GetModuleHandleW),
             hle_export!(GetModuleHandleA),
             hle_export!(GetModuleFileNameW),
@@ -526,9 +574,8 @@ pub(crate) fn module() -> HleModule {
             hle_export!(_invalid_parameter_noinfo_noreturn),
             hle_export!(TerminateProcess),
             hle_export!(SetUnhandledExceptionFilter),
-            hle_export!(QueryPerformanceCounter),
-            hle_export!(GetTickCount64),
-            hle_export!(GetTickCount),
+            hle_export!(SetThreadPriority),
+            hle_export!(SetThreadGroupAffinity),
         ],
     }
 }
@@ -549,22 +596,7 @@ mod host {
         DisableThreadLibraryCalls, GetModuleFileNameA, GetModuleFileNameW, GetModuleHandleA,
         GetModuleHandleW, GetProcAddress, LoadLibraryExA, LoadLibraryExW,
     };
-    use windows_sys::Win32::System::Performance::{
-        QueryPerformanceCounter, QueryPerformanceFrequency,
-    };
-    use windows_sys::Win32::System::SystemInformation::GetTickCount64;
     use windows_sys::Win32::System::Threading::TerminateProcess;
-
-    pub(super) fn raw_clock() -> (i64, i64, u64) {
-        let mut freq = 0i64;
-        let mut count = 0i64;
-        // SAFETY: valid stack pointers for Win32 performance counter queries.
-        unsafe {
-            QueryPerformanceFrequency(&mut freq);
-            QueryPerformanceCounter(&mut count);
-            (freq.max(1), count, GetTickCount64())
-        }
-    }
 
     unsafe extern "C" {
         #[link_name = "exit"]
@@ -693,10 +725,6 @@ mod host {
 mod host {
     use std::ffi::c_void;
 
-    pub(super) fn raw_clock() -> (i64, i64, u64) {
-        (10_000_000, 0, 0)
-    }
-
     pub(super) fn get_module_handle_w(_: *const u16) -> *mut c_void {
         std::ptr::null_mut()
     }
@@ -762,6 +790,44 @@ mod host {
 mod tests {
     use super::*;
 
+    /// The title's processors by number, moved to those the start names.
+    #[test]
+    fn the_titles_processors_are_moved_to_those_named() {
+        assert_eq!(parse_title_cpus(""), TitleCpus::AsAsked);
+        assert_eq!(parse_title_cpus("auto"), TitleCpus::AsAsked);
+        assert_eq!(parse_title_cpus("9-3"), TitleCpus::AsAsked);
+        assert_eq!(parse_title_cpus("0-64"), TitleCpus::AsAsked);
+        assert_eq!(parse_title_cpus(" all "), TitleCpus::All);
+        assert_eq!(parse_title_cpus("16-31"), TitleCpus::From(16, 16));
+        // One processor, all sixteen, and more than there is room for.
+        assert_eq!(moved(1 << 3, 16, 16), 1 << 19);
+        assert_eq!(moved(0xffff, 16, 16), 0xffff_0000);
+        assert_eq!(moved(0xffff, 8, 8), 0xff00);
+        assert_eq!(moved(0, 16, 16), 0);
+        assert_eq!(parse_title_cpus("even"), TitleCpus::Even);
+        assert_eq!(spread(0b1011), 0b100_0101);
+        assert_eq!(spread(0xffff), 0x5555_5555);
+        assert_eq!(spread(1 << 40), 1 << 40);
+    }
+
+    /// The title's idle and lowest threads run below normal; the others as
+    /// it sets them.
+    #[test]
+    fn no_title_thread_waits_for_idle_processors() {
+        let given: Vec<i32> = [-15, -2, -1, 0, 1, 2, 15].into_iter().map(title_priority).collect();
+        assert_eq!(given, [-1, -1, -1, 0, 1, 2, 15]);
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority};
+        std::thread::spawn(|| {
+            // SAFETY: plain calls on this thread.
+            let thread = unsafe { GetCurrentThread() };
+            assert_eq!(SetThreadPriority(thread, -15), 1);
+            // SAFETY: as above.
+            assert_eq!(unsafe { GetThreadPriority(thread) }, -1);
+        })
+        .join()
+        .unwrap();
+    }
+
     #[test]
     fn title_images_report_their_original_path() {
         let base = 0x7000_0000_0000;
@@ -781,6 +847,57 @@ mod tests {
         assert_eq!(&small, &[b'C', b':', b'\\', 0]);
     }
 
+    /// A name that fits clears the last error, as the host does: titles tell
+    /// a truncated name from a whole one by it.
+    #[cfg(windows)]
+    #[test]
+    fn a_module_name_that_fits_clears_the_last_error() {
+        use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
+        // SAFETY: this thread's last error.
+        let last_error = || unsafe { GetLastError() };
+        // SAFETY: sets this thread's last error.
+        let stale = || unsafe { SetLastError(ERROR_INSUFFICIENT_BUFFER) };
+        let base = 0x7200_0000_0000;
+        runtime::set_image_path(base, std::path::Path::new(r"C:\title\game.exe"));
+        let module = base as *mut c_void;
+        let (mut wide, mut narrow) = ([0u16; 512], [0u8; 512]);
+        stale();
+        assert_eq!(GetModuleFileNameW(module, wide.as_mut_ptr(), 512), 17);
+        assert_eq!(last_error(), 0, "a title image, wide");
+        stale();
+        assert_eq!(GetModuleFileNameA(module, narrow.as_mut_ptr(), 512), 17);
+        assert_eq!(last_error(), 0, "a title image, narrow");
+        // An exact fit is whole too (17 characters and the NUL).
+        stale();
+        assert_eq!(GetModuleFileNameA(module, narrow.as_mut_ptr(), 18), 17);
+        assert_eq!(last_error(), 0);
+        assert_eq!(GetModuleFileNameA(module, narrow.as_mut_ptr(), 17), 17);
+        assert_eq!(last_error(), ERROR_INSUFFICIENT_BUFFER);
+    }
+
+    /// The title's arguments come right after the program, and the list ends
+    /// in a null pointer; without any there is only the program.
+    #[test]
+    fn the_title_gets_its_own_arguments() {
+        let read = |made: &TitleArgv| {
+            // SAFETY: made above, kept for the whole run.
+            unsafe {
+                let (count, list) = (*made.count.get() as usize, *made.list.get());
+                assert!((*list.add(count)).is_null());
+                (0..count)
+                    .map(|i| CStr::from_ptr(*list.add(i)).to_str().unwrap().to_owned())
+                    .collect::<Vec<_>>()
+            }
+        };
+        let some = title_argv("victory.exe", &["-skipToIIS".into(), "-x=1".into()]);
+        assert_eq!(read(&some), ["victory.exe", "-skipToIIS", "-x=1"]);
+        assert_eq!(read(&title_argv("victory.exe", &[])), ["victory.exe"]);
+        // What the title is given: the same list every time.
+        assert_eq!(__p___argc(), __p___argc());
+        // SAFETY: as above.
+        unsafe { assert_eq!((*__p___argc(), (**__p___argv()).is_null()), (1, false)) };
+    }
+
     fn w(text: &str) -> Vec<u16> {
         text.encode_utf16().chain(Some(0)).collect()
     }
@@ -796,10 +913,10 @@ mod tests {
             ours
         );
         // A plain name stays the host's.
-        let host = host::get_proc_address(kernel32, c"GetCurrentProcessId".as_ptr().cast());
+        let host = host::get_proc_address(kernel32, c"GetTickCount".as_ptr().cast());
         assert!(!host.is_null());
         assert_eq!(
-            GetProcAddress(kernel32, c"GetCurrentProcessId".as_ptr().cast()),
+            GetProcAddress(kernel32, c"GetTickCount".as_ptr().cast()),
             host
         );
         // Host DLLs outside the host policy do not exist for the title.
@@ -849,5 +966,21 @@ mod tests {
         let runtime = LoadLibraryA(c"xgameruntime.dll".as_ptr().cast());
         assert!(!runtime.is_null());
         assert_eq!(GetModuleHandleW(w("XGameRuntime.dll").as_ptr()), runtime);
+    }
+
+    /// No buffer: nothing written, the error says it was too small.
+    #[test]
+    fn a_title_image_name_into_no_buffer() {
+        let base = 0x7300_0000_0000;
+        runtime::set_image_path(base, std::path::Path::new(r"C:\title\game.exe"));
+        let module = base as *mut c_void;
+        assert_eq!(GetModuleFileNameW(module, std::ptr::null_mut(), 0), 0);
+        assert_eq!(GetModuleFileNameA(module, std::ptr::null_mut(), 0), 0);
+        #[cfg(windows)]
+        {
+            // SAFETY: reads this thread's last error.
+            let last = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+            assert_eq!(last, ERROR_INSUFFICIENT_BUFFER);
+        }
     }
 }
