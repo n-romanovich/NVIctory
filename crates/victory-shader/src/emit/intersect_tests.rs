@@ -162,10 +162,10 @@ fn build(
     wide: bool,
     descriptor: Descriptor,
 ) -> Result<(HostShader, resource::Resources), ShaderError> {
-    let native = native(&program(wide, descriptor));
-    build_compute_shader(&native)
+    build_compute_shader(&native(&program(wide, descriptor)))
 }
 
+/// `native`, a compute program, translated (the tests' own way: no container).
 pub(super) fn build_compute_shader(
     native: &NativeProgram,
 ) -> Result<(HostShader, resource::Resources), ShaderError> {
@@ -194,7 +194,6 @@ pub(super) fn build_compute_shader(
         root_srvs: lowered.root_srvs,
         root_uavs: lowered.root_uavs,
         root_indexed_views: res.root_indexed_views.clone(),
-        half_views: lowered.half_views,
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         let mut copy = shader.dxil.clone();
@@ -302,6 +301,12 @@ fn scene() -> (Scene, Vec<Vec<Case>>) {
     let ids2 = [8, bvh::NONE, 24, 0x1fff_fffc];
     box_nodes.push((s.add(nodes::box32(ids2, around), 32), 5));
     box_nodes.push((s.add(nodes::box16(ids2, around), 16), 4));
+    // A child that is not there with inverted infinite bounds (the title's
+    // builder leaves such slots): every ray "enters" it at minus infinity.
+    let mut empty = lined;
+    empty[1] = [f32::INFINITY, f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
+    let ids3 = [0x105, bvh::NONE, 0x304, 0x400];
+    box_nodes.push((s.add(nodes::box32(ids3, empty), 32), 5));
     // Random boxes.
     for n in 0..6 {
         let boxes: [[f32; 6]; 4] = std::array::from_fn(|_| {
@@ -665,22 +670,151 @@ fn a_descriptor_of_numbers_is_title_memory_read_through_the_directory() {
     }
 }
 
-/// With `VICTORY_BVH_NO_HIT=1` a node test over title memory lowers and
-/// validates, and reads nothing: the program asks the host neither for the
-/// directory of title memory nor for the list of pages it found no copy
-/// of, which it does without the switch (the test above).
+/// Pure env policy check for `VICTORY_BVH_NO_HIT` / `VICTORY_BVH_BUILDER`.
 #[test]
-fn a_node_test_that_answers_no_hit_reads_nothing() {
+fn bvh_no_hit_policy_is_opt_in_and_blocked_when_builder_is_on() {
+    use std::ffi::OsStr;
+    let s = OsStr::new;
+    assert!(!super::bvh_no_hit_for(None, None));
+    assert!(!super::bvh_no_hit_for(None, Some(s("0"))));
+    assert!(!super::bvh_no_hit_for(Some(s("0")), None));
+    assert!(!super::bvh_no_hit_for(Some(s("0")), Some(s("0"))));
+    assert!(super::bvh_no_hit_for(Some(s("1")), None));
+    assert!(super::bvh_no_hit_for(Some(s("1")), Some(s("0"))));
+    assert!(!super::bvh_no_hit_for(None, Some(s("1"))));
+    assert!(!super::bvh_no_hit_for(Some(s("1")), Some(s("1"))));
+    assert!(!super::bvh_no_hit_for(Some(s("0")), Some(s("1"))));
+}
+
+/// With `VICTORY_BVH_NO_HIT=1` a node test lowers and validates with zero
+/// `SLOT_MEMORY` loads and zero `SLOT_FAULTS` writes, and executes cleanly on
+/// D3D12 hardware and WARP without binding any memory directory.
+#[test]
+fn a_node_test_that_answers_no_hit_reads_nothing_on_hardware_and_warp() {
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut ran_devices = 0;
     for wide in [true, false] {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                super::lower::intersect::TEST_NO_HIT.set(false);
+            }
+        }
+        let _reset = Reset;
         super::lower::intersect::TEST_NO_HIT.set(true);
-        let built = build(wide, WHOLE);
-        super::lower::intersect::TEST_NO_HIT.set(false);
-        let (shader, _) = built.expect("lowers with no hit");
-        assert!(!shader.root_srvs.contains(&super::SLOT_MEMORY));
-        assert!(!shader.root_uavs.contains(&super::SLOT_FAULTS));
-        // And with it off again, as before.
-        let (shader, _) = build(wide, WHOLE).expect("lowers through the directory");
-        assert!(shader.root_srvs.contains(&super::SLOT_MEMORY));
+        let (shader, _) = build(wide, WHOLE).expect("lowers with no_hit");
+        let (table_shader, _) = build(wide, Descriptor::Table).expect("table lowers with no_hit");
+        drop(_reset);
+
+        assert!(
+            !shader.root_srvs.contains(&super::SLOT_MEMORY),
+            "wide={wide}: no_hit must emit zero SLOT_MEMORY loads"
+        );
+        assert!(
+            !shader.root_uavs.contains(&super::SLOT_FAULTS),
+            "wide={wide}: no_hit must emit zero SLOT_FAULTS writes"
+        );
+        assert!(
+            !table_shader.root_srvs.contains(&super::SLOT_MEMORY),
+            "wide={wide}: table no_hit must emit zero SLOT_MEMORY loads"
+        );
+        let (full, _) = build(wide, WHOLE).expect("lowers through the directory");
+        assert!(full.root_srvs.contains(&super::SLOT_MEMORY));
+        assert!(full.root_uavs.contains(&super::SLOT_FAULTS));
+
+        let mut data = vec![0u32; (THREADS * RECORD / 4) as usize];
+        for t in 0..THREADS as usize {
+            let base = t * (RECORD / 4) as usize;
+            let active = t < 16;
+            let kind = (t % 8) as u32;
+            let ptr_lo = ((t as u32 + 1) << 6) | kind;
+            let ptr_hi = if wide { 0x12u32 } else { 0 };
+            data[base] = ptr_lo;
+            data[base + 1] = ptr_hi;
+            data[base + 2] = 100.0f32.to_bits();
+            data[base + 6] = 1.0f32.to_bits();
+            data[base + 9] = 1.0f32.to_bits();
+            data[base + 12] = u32::from(active);
+        }
+
+        let miss = bvh::MISS.map(f32::to_bits);
+        let none = [bvh::NONE; 4];
+
+        for (label, warp) in [("hardware", false), ("warp", true)] {
+            let Ok(host) = Host::new(warp) else {
+                eprintln!("no SM 6.6 {label} device; skipped");
+                continue;
+            };
+            let (root, pso) = host
+                .compute_pipeline(&shader)
+                .unwrap_or_else(|e| panic!("{label} wide={wide}: compute_pipeline failed: {e}"));
+            let out = host
+                .dispatch(
+                    &root,
+                    &pso,
+                    &Dispatch {
+                        roots: vec![(0, Root::Constants(vec![0; 5]))],
+                        views: &[
+                            View::Buffer {
+                                data: &data,
+                                stride: Stride::Raw,
+                            },
+                            View::RawUav(4 * THREADS),
+                        ],
+                        samplers: &[],
+                        groups: [1, 1, 1],
+                    },
+                )
+                .unwrap_or_else(|e| panic!("{label} wide={wide}: dispatch failed: {e}"));
+
+            for t in 0..THREADS as usize {
+                let got = &out[0][4 * t..4 * t + 4];
+                let want = if t >= 16 {
+                    BEFORE
+                } else if matches!(t % 8, 4 | 5) {
+                    none
+                } else {
+                    miss
+                };
+                assert_eq!(
+                    got, want,
+                    "{label} wide={wide} thread {t} (kind={}): got {got:x?} want {want:x?}",
+                    t % 8
+                );
+            }
+            ran_devices += 1;
+        }
+    }
+    assert!(ran_devices > 0, "no SM 6.6 device available");
+}
+
+/// With `VICTORY_BVH_MISS=1` (the launcher's default) a node test misses
+/// without a look in the directory of title memory: no `SLOT_MEMORY` load
+/// and no `SLOT_FAULTS` note, so the host maps and sends up no page for a
+/// node no branch reads.
+#[test]
+fn a_node_test_that_misses_every_node_asks_nothing_of_title_memory() {
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    for wide in [true, false] {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                super::lower::intersect::TEST_MISS.set(false);
+            }
+        }
+        let reset = Reset;
+        super::lower::intersect::TEST_MISS.set(true);
+        let (shader, _) = build(wide, WHOLE).expect("lowers with every node missed");
+        let (table_shader, _) = build(wide, Descriptor::Table).expect("table lowers with every node missed");
+        drop(reset);
+        for (form, s) in [("memory", &shader), ("table", &table_shader)] {
+            assert!(!s.root_srvs.contains(&super::SLOT_MEMORY), "wide={wide} {form}: a directory load");
+            assert!(!s.root_uavs.contains(&super::SLOT_FAULTS), "wide={wide} {form}: a fault note");
+        }
     }
 }
 
