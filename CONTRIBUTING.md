@@ -41,7 +41,7 @@ Every change must pass the static, unit, and policy checks before opening a pull
 | Diagnostics lint | `cargo clippy --workspace --all-targets --features diagnostics -- -D warnings` | Zero warnings |
 | Unit tests | `cargo test --workspace --locked -- --test-threads=1` | All tests passing |
 | Wave32 GPU oracle | `cargo test -p victory-shader --lib --locked emit::wave64_tests` | All hardware warp tests passing (`64/64` lanes) |
-| Release build | `cargo build --profile perf --locked -p victory` | Clean link with `-C target-cpu=x86-64-v3` |
+| Release build | `cargo build --release --locked -p victory` | Clean link with `-C target-cpu=x86-64-v3` |
 
 > [!TIP]
 > For visual or performance changes, run `scripts/ab_compare.ps1` with a warm pipeline cache to generate an objective metric delta table and side-by-side screenshot slider before submitting.

@@ -7,7 +7,7 @@ This guide covers common setup, driver, memory, and runtime issues on Windows wi
 Before debugging runtime issues, run the built-in 3-second hardware check:
 
 ```powershell
-.\target\perf\victory.exe selftest
+.\target\release\victory.exe selftest
 ```
 
 Verify that AVX2, Direct3D 12 Shader Model 6.6+, Tier 3 resource binding, Wave32, and the live 32x2 warp oracle (`64/64`) all report `PASS`.
@@ -31,8 +31,8 @@ Verify that AVX2, Direct3D 12 Shader Model 6.6+, Tier 3 resource binding, Wave32
 **Cause:** The NVIDIA driver is compiling translated DXIL shaders into native GPU pipelines (PSOs) for the first time.
 
 **Fix:**
-1. Allow the session to run for 2–3 minutes until `[PSO-WARM]` disappears (`being made == 0` in the log), then restart once; or
-2. Run `powershell -ExecutionPolicy Bypass -File .\scripts\prewarm.ps1` before launching to precompile active shaders offline.
+1. Run `.\target\release\victory.exe preload` (or let the Win32 launcher precompile before starting) so `host-pipelines.bin` is populated offline;
+2. Otherwise wait briefly while `WORLD_ACTIVE` throttles background pipeline compilation until `[PSO-WARM]` clears (`pipelines_made == 0`).
 
 ---
 
@@ -76,13 +76,13 @@ Verify that AVX2, Direct3D 12 Shader Model 6.6+, Tier 3 resource binding, Wave32
 
 **Cause:** `VICTORY_THREAD_TICKET` was manually disabled (`VICTORY_THREAD_TICKET=0`).
 
-**Fix:** Ensure `VICTORY_THREAD_TICKET` is unset (enabled by default) and confirm `.\target\perf\victory.exe selftest` reports `64/64` on the 32x2 warp oracle.
+**Fix:** Ensure `VICTORY_THREAD_TICKET` is unset (enabled by default) and confirm `.\target\release\victory.exe selftest` reports `64/64` on the 32x2 warp oracle.
 
 ## Exporting a Sanitized Bug Report
 
 If you encounter a reproducible issue, use the built-in bug report exporter in the NVIctory Launcher:
 
-1. Launch `.\target\perf\victory.exe` (with no arguments) to open the classic Windows launcher.
+1. Launch `.\target\release\victory.exe` (with no arguments) to open the classic Windows launcher.
 2. Click **Export Bug Report**.
 3. The exporter collects system hardware specs, `selftest` results, active `VICTORY_*` flags, and recent log tails while stripping local drive letters and usernames.
 

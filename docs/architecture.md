@@ -31,7 +31,7 @@ Title PE32+ Image
 | `victory-hle` | Console OS and memory HLE | Implements Win32/Xbox kernel APIs, `xmem` 2 MiB virtual memory sections, 256-shard 16 MiB remap locks, DirectStorage/synchronous file caching, and XInput/GameInput |
 | `victory-gpu` | Direct3D 12 translation | Translates D3D12.X queues, command lists, indirect dispatches, placed resources, and descriptors to host D3D12; runs async submission, copy queues, and AVX2 memory synchronization |
 | `victory-shader` | Shader translator | Decodes GFX10/RDNA2 ISA, reconstructs structured control flow, optimizes SSA IR, lowers Wave64 programs to NVIDIA Wave32, and emits validated DXIL bitcode |
-| `victory-pipeline` | Caching layer | Persists translated DXIL and compiled host pipeline state objects on disk with generation-safe atomic saves |
+| `victory-pipeline` | Caching layer | Persists translated DXIL and deterministic static-sampler host pipeline libraries (`host-pipelines.bin`) on disk with generation-safe atomic saves |
 | `victory-formats` | Format and layout tables | Maps console pixel formats, tiled/swizzled texture layouts, and shader container structures |
 | `victory-game` | Profile metadata | Console profile definitions (`series-x` 3840x2160 and `series-s` 1280x720) |
 | `apps/victory` | User-facing binary | CLI commands, hardware RTX self-test (`selftest.rs`), and classic native Win32 launcher (`launcher.rs`) |
@@ -52,6 +52,7 @@ The fundamental architectural difference between Xbox Series consoles and Window
 - **AVX2 Merging and In-Place Copies:** `merge_piece_avx2` uses branch-skipping AVX2 vector scans to merge modified byte runs, while `plaincopy.rs` performs in-place copies with page-fault fallback for unmapped boundaries.
 - **Parallel Deferred Execution:** Command list preparation executes deferred fills (`Step::Fill`) in parallel across worker threads, deduplicates `fill_ahead` upload ranges, and pools `shadow::exact` lookups under `RwLock` with 6-core `shadow::wide` batching.
 - **Dedicated Copy Queues (`VICTORY_QUEUE2=3`):** Offloads shader write readbacks and host-to-GPU uploads onto asynchronous D3D12 copy queues alongside the direct graphics queue.
+- **Pipeline Throttling & Small UAV Fast Path (`pipeline.rs`, `small_uav.rs`):** Throttles background PSO compilation during active 3D gameplay (`WORLD_ACTIVE`) so driver compiles never stall frame pacing, and routes small UAVs through a dedicated fast path.
 
 ## Descriptor Heap and Renderer Ports
 
@@ -80,4 +81,4 @@ For deep technical details on the NVIDIA-specific shader fixes, see [docs/nvidia
 
 - **Live Bottleneck Window Tag (`victory-gpu/src/host.rs`):** Continuously classifies the dominant per-frame cost (`[PSO-WARM]`, `[GPU]`, `[CPU-COPY]`, `[CPU-BACK]`, `[CPU-TEX]`, `[CPU-PREP]`, `[OK]`) directly in the window title bar.
 - **Structured Frame Logging (`victory-gpu/src/framelog.rs`):** Emits periodic per-frame breakdowns and machine-readable `BENCH_SUMMARY` JSON records for automated benchmarking and A/B regression analysis.
-- **Diagnostics Feature Flag:** Compiling with `--profile diag --features diagnostics` enables D3D12 Debug Layer hooks, DRED breadcrumbs, frame target captures, and extended timeline profiling without adding overhead to the `perf` release build.
+- **Diagnostics Feature Flag:** Compiling with `--profile diag --features diagnostics` enables D3D12 Debug Layer hooks, DRED breadcrumbs, frame target captures, and extended timeline profiling without adding overhead to the `release` build (Fat LTO + `mimalloc`).

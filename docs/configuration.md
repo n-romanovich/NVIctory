@@ -1,6 +1,6 @@
 # Configuration and Runtime Reference
 
-NVIctory supports three ways to configure and launch a title: the primary PowerShell launcher (`scripts/run.ps1`), direct CLI invocation (`victory.exe run`), and the built-in classic Windows GUI launcher (`victory.exe` with no arguments).
+NVIctory supports three ways to configure and launch a title: the classic Windows GUI launcher (`victory.exe` on Explorer double-click or `victory.exe launcher`), the PowerShell wrapper (`scripts/run.ps1`), and direct CLI invocation (`victory.exe play`).
 
 ## Path Configuration (`victory.toml`)
 
@@ -28,8 +28,10 @@ test_titles = []
 
 | Command | Description |
 |---|---|
-| `victory.exe` (no arguments) | Opens the classic native Win32 NVIctory Launcher |
+| `victory.exe` (Explorer double-click) | Opens the classic native Win32 NVIctory Launcher |
 | `victory.exe launcher` | Explicitly opens the native Win32 NVIctory Launcher |
+| `victory.exe play` | Launches the title with `victory.toml` discovery |
+| `victory.exe preload` | Precompiles shader translations and pipelines into cache ahead of time |
 | `victory.exe selftest` | Runs the 3-second hardware RTX self-test (CPU/AVX2, D3D12 SM 6.6+, Tier 3, Wave32, live 32x2 warp oracle) |
 | `victory.exe run <exe> --execute` | Maps, binds, and executes the title directly (`--console series-x` or `series-s`) |
 | `victory.exe translate` | Translates and validates shader containers offline (`--validate --pipelines --jobs <N>`) |
@@ -39,44 +41,41 @@ test_titles = []
 
 ## Built-In Classic Windows Launcher
 
-Double-clicking `target/perf/victory.exe` (or running it without arguments) opens a standard Windows dialog using native system controls and fonts (`apps/victory/src/launcher.rs`). From the launcher you can:
+Double-clicking `target/release/victory.exe` (or running `.\target\release\victory.exe launcher`) opens a standard Windows dialog using native system controls and fonts (`apps/victory/src/launcher.rs`). From the launcher you can:
 
-- Browse for the title executable and configure `cache_dir` / `data_dir`
-- Select console profile (`series-x` 4K native or `series-s` 720p) and output resolution (`Native`, `1920x1080`, `2560x1440`)
-- Toggle key NVIDIA RTX and telemetry switches (`VICTORY_FPS_COUNTER`, `VICTORY_FRAME_LOG`, `VICTORY_ASYNC_SUBMIT`, `VICTORY_PORT_DESCRIPTORS`)
+- Browse for the title executable (auto-discovered from `victory.toml` `game_dir`)
+- Select console profile (`Xbox Series X` or `Xbox Series S`) and Series X resolution (`1440p (Default)`, `4K Native (No DLSS)`, or `4K + DLSS Quality`)
+- Run two-phase **Shader & Pipeline Precompilation** on launch (skippable after 5 seconds)
+- Launch via `nvictory.exe` copy to bypass NVIDIA's `victory.exe` driver profile stall
 - Run **RTX Self-Test** directly from the dialog
 - Click **Export Bug Report** to generate a sanitized diagnostic archive stripped of local paths and usernames
-- Save settings back to `victory.toml` or launch immediately
+- Save launcher settings (`%LOCALAPPDATA%\victory\launcher.ini`) or launch immediately
 
 ## Key Runtime Environment Variables
 
-`scripts/run.ps1 -AutoTune` configures the recommended production defaults automatically. Individual switches can be overridden for debugging or hardware tuning:
+Use `victory.exe play --help` or the Win32 launcher to switch presets without editing environment variables directly:
 
 ### Display and Telemetry
 
 | Variable | Default / Recommended | Effect |
 |---|---|---|
-| `VICTORY_OUTPUT` | Unset (native 3840x2160) | Patches display output resolution (for example, `1920x1080`) |
-| `VICTORY_FPS_COUNTER` | `1` in `run.ps1` | Displays the live FPS and frame-time overlay (`0` disables) |
+| `VICTORY_NATIVE_1440P` / `VICTORY_RENDER_1080P` | Set via `play --res 1440\|4k\|1080to1440` | Controls Series X output/render resolution |
+| `VICTORY_FPS_COUNTER` | `1` (`All`: FPS, CPU, GPU, RAM) | Displays the top-left green HUD (`fps` for rate-only, `0` disables) |
 | `VICTORY_FRAME_LOG` | `1` in `bench.ps1` | Prints periodic per-frame timing breakdowns and draw counts to the console/log |
 | `VICTORY_CARD_METER` | `1` in `bench.ps1` | Enables GPU queue and copy-back breakdown telemetry |
 | `VICTORY_LOG` | `info` | Tracing filter level (`error`, `warn`, `info`, `debug`) |
 
-### Memory, Copy Queues, and Descriptor Sync
+### Memory, Copy Queues, and Upscaling
 
-| Variable | Recommended | Effect |
+| Variable | Default / Controlled Via | Effect |
 |---|---|---|
-| `VICTORY_ASYNC_SUBMIT` | `1` | Moves command-list preparation and D3D12 submission onto a dedicated worker thread |
-| `VICTORY_QUEUE2` | `3` | Uses dedicated D3D12 copy queues for both uploads and shader write readbacks |
-| `VICTORY_PORT_DESCRIPTORS` | `1` | Enables Renderer Port 2 patched descriptor store hooks (with `CHECK=8`, `EVERY=16`) |
-| `VICTORY_SYNC_BESIDE` | `1` | Mirrors title descriptor heap pages concurrently with frame preparation |
-| `VICTORY_LIGHT_REFRESH` | `1` | Uses block guard bits for fast buffer refresh checks before falling back to write-watch |
-| `VICTORY_COPY_PLAIN` | `1` | Executes in-place AVX2 title memory copies instead of kernel syscalls |
-| `VICTORY_LEVELS_ON_DEMAND` | `1` | Allocates tiled texture mip levels on demand to conserve VRAM |
-| `VICTORY_WINDOW_UPLOAD` | `1` | Uses Resizable BAR / CPU-visible VRAM windows for uploads when supported |
-| `VICTORY_CARD_BUFFERS_MB` | `1280` (16 GB VRAM) | Cap for card-resident host buffer copies (auto-tuned down on 8 GB GPUs) |
-| `VICTORY_CARD_WINDOWS_MB` | `2048` (16 GB VRAM) | Cap for GPU upload window reservations |
-| `VICTORY_REAPER` | `1` | Offloads COM / D3D12 object destruction to a background reaper thread |
+| `VICTORY_DLSS` / `VICTORY_DLSS_MODE` | `play --dlss <mode>` | NVIDIA DLSS Super Resolution (`off`, `dlaa`, `quality`, `balanced`, `performance`, `ultraperformance`) |
+| `VICTORY_FRAMEGEN` / `VICTORY_FSR_FRAMEGEN` | `play --framegen <2..6> --fg-type <auto\|dlss\|fsr>` | Enables DLSS or AMD FSR 3 Frame Generation |
+| `VICTORY_TEARING` | `1` (`0` in `highfps` FSR3 FG) | Controls DXGI `ALLOW_TEARING` on SwapChain Present |
+| `VICTORY_WAVE_FOLDED` | `0` | Keeps folded shader lowering off by default to prevent background/DOF tile corruption |
+| `VICTORY_TEXSPK_PASS_MS` / `VICTORY_TEXTURE_CATCHUP` | `4` / `0` | Bounds per-frame texture upload passes to avoid multi-second stalls |
+| `VICTORY_WIDE_THREADS` / `VICTORY_WIDE_SPIN` | `4` / `0` | Write-watch compare worker thread count and spin count |
+| `VICTORY_LAZY_COMPARE_MB` / `VICTORY_LAZY_NARROW` | `16` / `1` | Lazy compare threshold and narrowed compare ranges |
 
 ### Shader and Diagnostics Switches (Development / `diag` Profile)
 

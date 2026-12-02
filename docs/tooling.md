@@ -21,7 +21,7 @@ During execution, NVIctory appends a real-time bottleneck classification tag to 
 Runs a 3-second standalone verification of the host CPU, Direct3D 12 runtime, and NVIDIA GPU (`apps/victory/src/selftest.rs`):
 
 ```powershell
-.\target\perf\victory.exe selftest
+.\target\release\victory.exe selftest
 ```
 
 Checks performed:
@@ -41,11 +41,13 @@ powershell -ExecutionPolicy Bypass -File .\scripts\doctor.ps1
 
 Pass `-AutoTune` to `scripts/run.ps1` to apply these settings automatically at launch.
 
-## Active-Shader Prewarmer (`scripts/prewarm.ps1`)
+## Active-Shader Prewarmer (`victory preload` / `scripts/prewarm.ps1`)
 
-Translates and compiles active shaders into `cache_dir` before launching the title, eliminating cold shader-compilation stalls during the opening scenes:
+Translates and compiles active shaders and deterministic static-sampler `host-pipelines.bin` entries into `cache_dir` before launching the title, eliminating cold shader-compilation stalls during the opening scenes (the Win32 launcher runs `warm --library-only` automatically and allows skipping after 5 seconds):
 
 ```powershell
+.\target\release\victory.exe preload
+# or:
 powershell -ExecutionPolicy Bypass -File .\scripts\prewarm.ps1
 ```
 

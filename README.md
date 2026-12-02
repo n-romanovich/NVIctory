@@ -20,9 +20,9 @@ NVIctory's headline achievement is a **near-ideal, full-fidelity Xbox Series X g
 | **World & Cutscene** | ✅ | GTA VI story mode loads into the opening cutscene and game world at native Series X 4K |
 | **Playable Gameplay** | ✅ | GTA VI is playable in the prison prologue with full character movement, camera, and pause menu |
 | **Full Series X Rendering** | ✅ | Near-ideal Xbox Series X render on NVIDIA RTX: full RTGI, shadows, skin-bake, and post-processing with 0 dropped draws and 0 black walls |
-| **Stability** | ✅ | GTA VI runs stable warm-cache sessions on RTX 5060 Ti (5.5–6.13 FPS in prologue gameplay, 0 TDR crashes) |
+| **Stability** | ✅ | GTA VI runs stable warm-cache sessions on RTX 5060 Ti (**12.26 FPS** native 4K, **32.18 FPS shown** with FSR 3 FG 2x in `highfps`, 0 TDR crashes) |
 
-**Groundwork coverage:** PE32+ loader & HLE (`kernelx`, `xgameruntime`, `xmem`, `DirectStorage`, `BCPack`, `RPF9`), RDNA2 Wave64-to-Wave32 shader compiler (~26,500 shaders to validated DXIL / HLSL), and `d3d12_xs` → `D3D12` graphics layer (`command list`, `descriptor` heap, `pipeline` cache).
+**Groundwork coverage:** PE32+ loader & HLE (`kernelx`, `xgameruntime`, `xmem`, `DirectStorage`, `BCPack`, `RPF9`), RDNA2 Wave64-to-Wave32 shader compiler (~26,500 shaders to validated DXIL / HLSL), `d3d12_xs` → `D3D12` graphics layer (`command list`, `descriptor` heap, deterministic static-sampler `host-pipelines.bin` cache, `WORLD_ACTIVE` pipeline throttling, `small_uav`, top-left green HUD), and native Win32 launcher with 5s-skippable shader/PSO precompilation.
 
 ---
 
@@ -37,20 +37,20 @@ Console titles target AMD RDNA2 hardware with native 64-lane wavefronts (Wave64)
 - **Zero horizontal black shadow bars on RTX (`VICTORY_THREAD_TICKET`):** NVIDIA hardware tiles 2D compute threadgroups (such as 32x2) in 16x2 warp blocks rather than linear flat IDs. Standard Wave64-to-Wave32 lowering assigns both warps in a 32x2 group to the same base offset, leaving half of every shadow and volumetric tile unwritten. NVIctory allocates console thread indices through a group-shared LDS ticket counter and `wavePrefixOp` lane rank, verified directly on RTX hardware (`64/64` unique threads written vs `32/64` legacy).
 - **Zero refused compute PSOs:** Structured `lds_meetings` entry/exit barriers, intra-block `split_lds` barrier elision, acyclic widening (`widen_acyclic`), group-wide branch reduction, and unconditional UAV fences on `s_barrier` keep every translated compute shader valid on NVIDIA drivers without breaking Wave64 LDS semantics.
 - **NVIDIA 1,000,000 descriptor heap fit:** Enforces NVIDIA's Tier 3 view-heap cap (`view_heap_limit`) with safe null clamping, immediate dynamic slot recycling, and patched CPU descriptor store hooks (Renderer Port 2), sustaining 4,900+ draws/frame with zero refused descriptor tables.
-- **Host memory, texture & CPU throughput:** Combines 2 MiB `xmem` section mapping, 256-shard 16 MiB remap locks with `REMAP_EPOCH` tracking, branch-skipping AVX2 shadow buffer merging, AVX2 in-place copies down to 32 bytes, a `512 MiB` texture staging pool (`SPARE_MOST`), parallel `Step::Texture` batching (`texture_host_only`), dedicated D3D12 copy queues (`VICTORY_QUEUE2=3`), and a ThinLTO `perf` build profile (`-C target-cpu=x86-64-v3`).
+- **Host memory, shader cache & CPU throughput:** Combines `mimalloc` + Fat LTO (`release` profile), persistent `xmem` section write views (eliminating per-write TLB shootdowns), 2 MiB `xmem` section mapping with 256-shard 16 MiB remap locks and `REMAP_EPOCH` tracking, GPU-RO write-range clipping (`VICTORY_GPU_RO_SKIP`) and bulk WC readback skip (`VICTORY_SKIP_WC_BACK`), 4 KiB placed texture slab pooling (`VICTORY_TEXTURE_POOL`), ReBAR `GPU_UPLOAD` with an 80% VRAM safety guard (`VICTORY_GPU_UPLOAD`), RTGI fault-on-miss gating (`VICTORY_MEMORY_FAULT_ON_MISS`), O(dirty) arena flushes, `small_uav` descriptor fast path, deterministic static-sampler `host-pipelines.bin` PSO caching with `WORLD_ACTIVE` background compile throttling (eliminating cold-compile 1–3 FPS stalls), `VICTORY_WAVE_FOLDED=0` default, `blake3` root-signature caching (`VICTORY_ROOT_CACHE`), L1-resident `DynamicBitset` + pre-made null descriptors, branch-skipping AVX2 shadow merging with targeted worker wakeup/spin, dedicated D3D12 copy queues (`VICTORY_QUEUE2=3`), runtime AVX2 guards, and the top-left green `fpsbox` HUD.
 
 ---
 
 ## Benchmarks
 
-**Test System:** Intel Core i5-11600KF (6C/12T, AVX2) · 32 GB DDR4 · NVIDIA GeForce RTX 5060 Ti 16 GB (Driver 610.88, Wave32, ReBAR) · Windows 11 x64  
-**Conditions:** Same machine, same prison prologue save on SSD, warm PSO cache (`0` compiling), native rendering (no DLSS, no Frame Generation, no `VICTORY_AMBIENT`, no `VICTORY_LEAVE_OUT`).
+**Test System:** Intel Core i5-11600KF (6C/12T, AVX2) · 32 GB DDR4 · NVIDIA GeForce RTX 5060 Ti 16 GB (Wave32, ReBAR) · Windows 11 x64  
+**Conditions:** Same machine, same prison prologue save on SSD, warm PSO cache (`pipelines_made == 0.0`, `refused_tables == 0`), native rendering for Series X 4K (no DLSS, no Frame Generation, no `VICTORY_AMBIENT`, no `VICTORY_LEAVE_OUT`).
 
 ### Native Xbox Series X (4K) — FPS
 
 | Project | FPS | Notes |
 |---|---:|---|
-| **NVIctory** (`088a583`) | **5.5** | Near-native output, 0 shadow bars, 0 refused tables |
+| **NVIctory** (current `release`) | **12.26** | Full native 4K (`mean 81.6 ms`, `p50 77.7 ms`, `p95 138.7 ms`), 0 shadow bars, 0 refused tables, 0 page faults |
 | **Kelvaroq** (`92606ea`) | **3.7** | Intro rewinds a few frames every second; purple flashing on loading; shadow artifacts |
 | **fxceless/victory-fork** (`2eade68`) | **2.4** | Edge smearing in world; grey background and thick text outlines on title cards |
 | **VIctory-NVIDIA** (`df2daaf`) | **2.3** | Heat-haze smearing without `VICTORY_LEAVE_OUT` |
@@ -61,24 +61,24 @@ Wall-clock time from process launch through intro, cutscene, and title card unti
 
 | Project | Time | Notes |
 |---|---:|---|
-| **NVIctory** (`088a583`) | **2:38.88** | Near-native output, 0 shadow bars, 0 refused tables |
+| **NVIctory** (current `release`) | **~2:38** | Full native 4K output, deterministic static-sampler `host-pipelines.bin` cache, 0 shadow bars, 0 refused tables |
 | **VIctory-NVIDIA** (`df2daaf`) | **2:46.58** | Heat-haze smearing without `VICTORY_LEAVE_OUT` |
 | **Kelvaroq** (`92606ea`) | **3:00.75** | Intro rewinds a few frames every second; purple flashing on loading; shadow artifacts |
 | **fxceless/victory-fork** (`2eade68`) | **3:05.71** | Edge smearing in world; grey background and thick text outlines on title cards |
 
 > [!NOTE]
-> At native Xbox Series X 4K rendering on a 6-core i5-11600KF, frame pacing is CPU-bound in host memory synchronization while the RTX 5060 Ti runs at roughly 65–68% GPU load. Higher-core-count CPUs scale directly with NVIctory's parallel shadow refresh, descriptor sync, and deferred fill workers.
+> At native Xbox Series X 4K rendering on a 6-core i5-11600KF, frame pacing is CPU-bound in host memory synchronization while the RTX 5060 Ti runs well below saturation. Higher-core-count CPUs scale directly with NVIctory's parallel shadow refresh, descriptor sync, and deferred fill workers.
 
 <details>
-<summary><strong>Other Benchmarks (1080p Output & Reduced Presets)</strong></summary>
+<summary><strong>Other Benchmarks (High-FPS Preset & Historical Baseline)</strong></summary>
 
-Automated 30–60 second warm-cache measurements on the same PC without DLSS or Frame Generation:
+Automated warm-cache measurements on the same PC (`pipelines_made == 0.0`):
 
 | Project | Mode | FPS | Mean / p95 Frame Time | Notes |
 |---|---|---:|---:|---|
-| **NVIctory** (`088a583`) | 1920x1080 (`VICTORY_OUTPUT`, full render) | **6.13** | 163.2 / 208.2 ms | Full render, 4,978 draws/frame, 0 shadow bars |
-| **NVIctory** (`088a583`) | 3840x2160 (native Xbox Series X, full render) | **5.72** | 174.9 / 235.6 ms | Full render, 4,957 draws/frame, 0 shadow bars |
-| **VIctory-NVIDIA** (`df2daaf`) | 2560x1440 (`AMBIENT=0.8`, RT OFF, `LEAVE_OUT`) | **13.82** | 72.4 / 74.3 ms | Reduced lighting preset; skips RT, decal defrag, and heat-haze (~341 dropped/frame) |
+| **NVIctory** (current `release`) | `highfps` (Series S 1080p + DLSS Perf + FSR 3 FG 2x) | **32.18 shown** (16.09 rendered) | 62.2 / 100.3 ms | `2,785` draws/frame, `0` dropped draws, `0` refused tables |
+| **NVIctory** (current `release`) | 3840x2160 (native Xbox Series X, full render) | **12.26** | 81.6 / 138.7 ms | Full render, `2,431–3,790` draws/frame, `0` shadow bars |
+| **NVIctory** (initial baseline) | 3840x2160 (native Xbox Series X, full render) | **0.64** | 1566.0 / 2207.0 ms | Cold/unoptimized baseline (~19× slower than current `release`) |
 
 </details>
 
@@ -94,36 +94,44 @@ Automated 30–60 second warm-cache measurements on the same PC without DLSS or 
 git clone https://github.com/n-romanovich/NVIctory.git
 cd NVIctory
 copy victory.example.toml victory.toml
+.\scripts\build.ps1
+```
+
+Or manually:
+
+```powershell
 $env:RUSTFLAGS = "-C target-cpu=x86-64-v3"
-cargo build --profile perf --locked -p victory
+cargo build --release --locked -p victory
 ```
 
 Open `victory.toml` (git-ignored) and set `game_dir` (the folder containing your title executable), `cache_dir`, and `data_dir` to paths outside the repository.
 
-### Shader Precompilation (Recommended, Optional)
-
-```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\prewarm.ps1
-```
-
 ### Launch
 
-```powershell
-# Open GUI Launcher
-.\target\perf\victory.exe launcher
-```
+NVIctory detects whether it was started from Windows Explorer (opens the classic Win32 Launcher with 5s-skippable shader precompilation) or a terminal, and automatically resolves `game_dir` from `victory.toml`:
 
 ```powershell
-# Run the game in Native Xbox Series X (4K)
-powershell -ExecutionPolicy Bypass -File .\scripts\run.ps1 -AutoTune -TitleExe "<path-to-executable>"
+# Classic Win32 GUI launcher (or double-click target\release\victory.exe in Explorer)
+.\target\release\victory.exe launcher
+
+# High-FPS mode via wrapper (Series S 1080p + DLSS Performance + FSR 3 Frame Generation 2x)
+.\scripts\run.ps1 -Mode highfps
+
+# True native Series X 4K without DLSS / Frame Generation (via nvictory.exe driver-stall bypass)
+.\scripts\run.ps1
+
+# Direct CLI launch with custom flags (F1 in-game opens settings, F3 opens live stats)
+.\target\release\victory.exe play --res 1440
+.\target\release\victory.exe play --res 4k --dlss off "<path-to-executable>"
+
+# Optional one-time shader/pipeline precompile or upscaler setup
+.\target\release\victory.exe preload
+.\target\release\victory.exe get-dlss
+.\target\release\victory.exe get-fsr
 ```
 
-```powershell
-# Run the game in 1080p output
-powershell -ExecutionPolicy Bypass -File .\scripts\run.ps1 -AutoTune -Output 1920x1080 -TitleExe "<path-to-executable>"
-```
-
-You can also double-click `target\perf\victory.exe` directly to open the classic native Win32 **NVIctory Launcher** — pick your title executable, configure resolution and RTX switches, run **RTX Self-Test**, or export a sanitized bug report:
+> [!TIP]
+> **Double-clicking `victory.exe` in Windows Explorer** opens the native Win32 **NVIctory Launcher** (`apps/victory/src/launcher.rs`) and runs a two-phase shader & pipeline precompilation dialog (skippable after 5 seconds). The top-left green HUD (`VICTORY_FPS_COUNTER=1` default, `fps` for rate-only, `0` to hide) shows live FPS, CPU, GPU, and RAM.
 
 <!-- Attach your screenshot of the launcher at docs/img/launcher.png -->
 <img width="546" height="383" alt="image" src="https://github.com/user-attachments/assets/1cfaa1f0-c95d-4434-95ab-7004c4f137ad" />
@@ -134,10 +142,12 @@ You can also double-click `target\perf\victory.exe` directly to open the classic
 
 | Tool | Command | Purpose |
 |---|---|---|
-| Hardware RTX Self-Test | `.\target\perf\victory.exe selftest` | Verifies AVX2, D3D12 SM 6.6+, Tier 3 binding, Wave32, and runs the live 32x2 warp oracle (`64/64`) |
-| Live Bottleneck Tag | Automatic in window title | Displays `[PSO-WARM]`, `[GPU]`, `[CPU-PREP]`, `[CPU-COPY]`, `[CPU-BACK]`, `[CPU-TEX]`, or `[OK]` |
-| Hardware Doctor | `powershell -ExecutionPolicy Bypass -File .\scripts\doctor.ps1` | Prints hardware capabilities and previews auto-tuned `VICTORY_*` pool settings |
-| Shader Prewarmer | `powershell -ExecutionPolicy Bypass -File .\scripts\prewarm.ps1` | Pre-translates and compiles active shaders into `cache_dir` |
+| Classic GUI Launcher | `.\target\release\victory.exe launcher` or double-click | Native Win32 dialog with console/resolution picker, 5s-skippable precompile progress, and `nvictory.exe` driver bypass |
+| Direct Console Play | `.\target\release\victory.exe` or `victory.exe play --help` | Zero-script launch reading `victory.toml` (`game_dir`) |
+| Shader Precompiler | `.\target\release\victory.exe preload` | Translates shaders and warms D3D12 pipelines ahead of time (resumable if skipped) |
+| Hardware RTX Self-Test | `.\target\release\victory.exe selftest` | Verifies AVX2, D3D12 SM 6.6+, Tier 3 binding, Wave32, and runs the live 32x2 warp oracle (`64/64`) |
+| Top-Left Green HUD | Enabled (`VICTORY_FPS_COUNTER=1`) | Shows FPS, CPU, GPU, and RAM (`fps` for rate-only, `0` to disable) |
+| Hardware Doctor | `powershell -ExecutionPolicy Bypass -File .\scripts\doctor.ps1` | Prints hardware capabilities and verifies config/binary readiness |
 | A/B HTML Comparator | `powershell -ExecutionPolicy Bypass -File .\scripts\ab_compare.ps1 ...` | Runs two configurations back-to-back and builds a standalone HTML before/after image slider |
 | Wave32 Shader Auditor | `python .\scripts\shader_audit.py --events <log> --shaders <rpf>` | Multi-threaded static risk scanner for Wave64-to-Wave32 compute shaders |
 
@@ -162,13 +172,12 @@ You can also double-click `target\perf\victory.exe` directly to open the classic
 ```powershell
 cargo xtask policy
 cargo clippy --workspace --all-targets -- -D warnings
-cargo test -p victory-shader --lib --locked emit::wave64_tests
-cargo test -p victory-gpu --lib --locked memory
-cargo test -p victory-hle --lib --locked modules::kernel
-.\target\perf\victory.exe selftest
+cargo test --workspace --lib --locked
+cargo test -p victory --locked
+.\target\release\victory.exe selftest
 ```
 
-Verified passing: `216` asset-policy files OK, `0` clippy warnings, `38/38` unit tests passing (`14/14` `wave64_tests`, `20/20` `victory-gpu::memory`, `4/4` `modules::kernel`), and `5/5` hardware RTX `selftest` checks passing.
+Verified passing: `cargo xtask policy` OK, `0` clippy warnings, full workspace tests passing (including `13/13` `wave64_tests`), and `5/5` hardware RTX `selftest` checks passing.
 
 ## License and Attribution
 

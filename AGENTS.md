@@ -68,10 +68,10 @@ cargo test -p victory-shader --lib --locked emit::wave64_tests
 git status --short
 ```
 
-If `apps/victory` or `crates/victory-gpu` was modified, also verify a clean `perf` build and live hardware self-test:
+If `apps/victory` or `crates/victory-gpu` was modified, also verify a clean `release` build and live hardware self-test:
 
 ```powershell
 $env:RUSTFLAGS = "-C target-cpu=x86-64-v3"
-cargo build --profile perf --locked -p victory
-.\target\perf\victory.exe selftest
+cargo build --release --locked -p victory
+.\target\release\victory.exe selftest
 ```

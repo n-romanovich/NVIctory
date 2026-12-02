@@ -68,7 +68,7 @@ NVIDIA D3D12 drivers report a maximum shader-visible CBV/SRV/UAV descriptor heap
 Before playing or filing a bug report on any NVIDIA GPU, verify your hardware and driver stack in 3 seconds:
 
 ```powershell
-.\target\perf\victory.exe selftest
+.\target\release\victory.exe selftest
 ```
 
 A healthy RTX system reports:
