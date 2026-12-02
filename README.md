@@ -133,8 +133,8 @@ NVIctory detects whether it was started from Windows Explorer (opens the classic
 > [!TIP]
 > **Double-clicking `victory.exe` in Windows Explorer** opens the native Win32 **NVIctory Launcher** (`apps/victory/src/launcher.rs`) and runs a two-phase shader & pipeline precompilation dialog (skippable after 5 seconds). The top-left green HUD (`VICTORY_FPS_COUNTER=1` default, `fps` for rate-only, `0` to hide) shows live FPS, CPU, GPU, and RAM.
 
-<!-- Attach your screenshot of the launcher at docs/img/launcher.png -->
-<img width="546" height="383" alt="image" src="https://github.com/user-attachments/assets/1cfaa1f0-c95d-4434-95ab-7004c4f137ad" />
+<img width="820" height="404" alt="image" src="https://github.com/user-attachments/assets/046050c4-546d-4fd8-b271-00f36eb04be0" />
+
 
 ---
 
