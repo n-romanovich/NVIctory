@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde::Deserialize;
 
-use crate::policy::ensure_outside_repo;
+use crate::policy::{ensure_outside_repo, is_within};
 
 #[derive(Debug, Default, Clone)]
 pub struct Config {
@@ -43,40 +43,42 @@ struct FilePaths {
     test_titles: Vec<PathBuf>,
 }
 
+fn find_config_from(cwd_candidate: &Path, exe_path: Option<&Path>) -> Option<PathBuf> {
+    if cwd_candidate.is_file() {
+        return Some(cwd_candidate.to_path_buf());
+    }
+    let mut dir = exe_path.and_then(Path::parent)?;
+    for _ in 0..4 {
+        let candidate = dir.join("victory.toml");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        dir = dir.parent()?;
+    }
+    None
+}
+
 impl Config {
     /// Loads configuration from the environment and the config file.
     pub fn load() -> Result<Self> {
-        let explicit = std::env::var_os("VICTORY_CONFIG").map(PathBuf::from);
-        let path = if let Some(ref p) = explicit {
-            p.clone()
-        } else {
-            let cwd = PathBuf::from("victory.toml");
-            if cwd.is_file() {
-                cwd
-            } else {
-                std::env::current_exe()
-                    .ok()
-                    .and_then(|exe| {
-                        exe.ancestors()
-                            .skip(1)
-                            .take(4)
-                            .map(|dir| dir.join("victory.toml"))
-                            .find(|cand| cand.is_file())
-                    })
-                    .unwrap_or(cwd)
+        let explicit = explicit_config_path(|k| std::env::var_os(k));
+        let path = explicit.clone().or_else(|| {
+            let exe = std::env::current_exe().ok();
+            find_config_from(Path::new("victory.toml"), exe.as_deref())
+        });
+        let file = match (path, explicit) {
+            (Some(path), _) if path.is_file() => {
+                let text = std::fs::read_to_string(&path)
+                    .with_context(|| format!("reading {}", path.display()))?;
+                Some((path, text))
             }
-        };
-        let file = if path.is_file() {
-            let text = std::fs::read_to_string(&path)
-                .with_context(|| format!("reading {}", path.display()))?;
-            Some((path, text))
-        } else if let Some(p) = explicit {
-            anyhow::bail!(
-                "VICTORY_CONFIG points at {}, which does not exist",
-                p.display()
-            );
-        } else {
-            None
+            (_, Some(p)) => {
+                anyhow::bail!(
+                    "VICTORY_CONFIG points at {}, which does not exist",
+                    p.display()
+                );
+            }
+            _ => None,
         };
         let (source, parsed) = match file {
             Some((path, text)) => {
@@ -107,6 +109,14 @@ impl Config {
         let data_dir = env_path("VICTORY_DATA_DIR")
             .or(file.data_dir)
             .map_or_else(|| default_dir("data"), Ok)?;
+        if is_within(&data_dir, &cache_dir)? {
+            anyhow::bail!(
+                "data_dir ({}) must not be the cache_dir ({}) or inside it: the cache may be \
+                 deleted at any time",
+                data_dir.display(),
+                cache_dir.display()
+            );
+        }
         Ok(Config {
             game_dir: env_path("VICTORY_GAME_DIR").or(file.game_dir),
             cache_dir,
@@ -135,6 +145,14 @@ impl Config {
     }
 }
 
+/// The config file explicitly named by the environment, if any. An empty
+/// `VICTORY_CONFIG` means unset, like the other path variables.
+fn explicit_config_path(env: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    env("VICTORY_CONFIG")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
 fn subdir(root: &Path, sub: &str) -> Result<PathBuf> {
     let dir = root.join(sub);
     ensure_outside_repo(&dir)?;
@@ -142,8 +160,19 @@ fn subdir(root: &Path, sub: &str) -> Result<PathBuf> {
     Ok(dir)
 }
 
-/// `%LOCALAPPDATA%/victory/<name>` (elsewhere the XDG or home cache).
+/// The folder for everything of ours (settings, logs, caches, saves,
+/// downloads) when `VICTORY_HOME` names one: for a full C: drive, e.g.
+/// `setx VICTORY_HOME D:\victory`. Else `%LOCALAPPDATA%\victory`.
+pub fn home_override() -> Option<PathBuf> {
+    std::env::var_os("VICTORY_HOME").filter(|v| !v.is_empty()).map(PathBuf::from)
+}
+
+/// `%LOCALAPPDATA%/victory/<name>` (elsewhere the XDG or home cache), or
+/// `VICTORY_HOME/<name>`.
 fn default_dir(name: &str) -> Result<PathBuf> {
+    if let Some(home) = home_override() {
+        return Ok(home.join(name));
+    }
     let base = std::env::var_os("LOCALAPPDATA")
         .or_else(|| std::env::var_os("XDG_CACHE_HOME"))
         .map(PathBuf::from)
@@ -205,6 +234,17 @@ mod tests {
     }
 
     #[test]
+    fn empty_config_env_is_ignored() {
+        let empty = |k: &str| (k == "VICTORY_CONFIG").then(OsString::new);
+        assert_eq!(explicit_config_path(empty), None);
+        let set = |k: &str| (k == "VICTORY_CONFIG").then(|| OsString::from("custom.toml"));
+        assert_eq!(
+            explicit_config_path(set),
+            Some(PathBuf::from("custom.toml"))
+        );
+    }
+
+    #[test]
     fn example_config_parses() {
         let text = include_str!("../../../victory.example.toml");
         let parsed: FileConfig = toml::from_str(text).unwrap();
@@ -229,5 +269,51 @@ mod tests {
             ..Default::default()
         };
         assert!(cfg.data_subdir("x").is_err());
+    }
+
+    fn resolve_dirs(cache: &Path, data: &Path) -> Result<Config> {
+        let file = FilePaths {
+            cache_dir: Some(cache.to_path_buf()),
+            data_dir: Some(data.to_path_buf()),
+            ..Default::default()
+        };
+        Config::resolve(file, None, |_| None)
+    }
+
+    #[test]
+    fn data_dir_equal_to_cache_dir_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(resolve_dirs(tmp.path(), tmp.path()).is_err());
+    }
+
+    #[test]
+    fn data_dir_inside_cache_dir_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path().join("cache");
+        assert!(resolve_dirs(&cache, &cache.join("data")).is_err());
+        assert!(resolve_dirs(&cache, &cache.join("a/../data")).is_err());
+    }
+
+    #[test]
+    fn sibling_with_similar_prefix_and_cache_inside_data_are_allowed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path().join("cache");
+        assert!(resolve_dirs(&cache, &tmp.path().join("cache-old")).is_ok());
+        let data = tmp.path().join("data");
+        assert!(resolve_dirs(&data.join("cache"), &data).is_ok());
+    }
+
+    #[test]
+    fn find_config_walks_exe_ancestors_when_cwd_has_none() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root_cfg = tmp.path().join("victory.toml");
+        std::fs::write(&root_cfg, "[paths]\n").unwrap();
+        let exe = tmp.path().join("target").join("release").join("victory.exe");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        let missing_cwd = tmp.path().join("nonexistent-victory.toml");
+        assert_eq!(
+            find_config_from(&missing_cwd, Some(&exe)),
+            Some(root_cfg)
+        );
     }
 }
