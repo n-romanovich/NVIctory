@@ -283,6 +283,8 @@ pub(crate) fn draw(host: &crate::host::Host, list: &ID3D12GraphicsCommandList, b
     } else {
         (RATE_COLUMNS, 1)
     };
+    #[cfg(feature = "diagnostics")]
+    let _ours = crate::replay::record::unrecorded();
     let mut panel = PANEL.lock().unwrap_or_else(|e| e.into_inner());
     let panel = panel.get_or_insert_with(Panel::default);
     let made_for = Some((format.0, scale, columns, rows));
