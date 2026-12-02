@@ -117,10 +117,10 @@ NVIctory detects whether it was started from Windows Explorer (opens the classic
 # High-FPS mode via wrapper (Series S 1080p + DLSS Performance + FSR 3 Frame Generation 2x)
 .\scripts\run.ps1 -Mode highfps
 
-# True native Series X 4K without DLSS / Frame Generation (via nvictory.exe driver-stall bypass)
+# True native Series X 4K without DLSS / Frame Generation
 .\scripts\run.ps1
 
-# Direct CLI launch with custom flags (F1 in-game opens settings, F3 opens live stats)
+# Direct CLI launch with custom flags
 .\target\release\victory.exe play --res 1440
 .\target\release\victory.exe play --res 4k --dlss off "<path-to-executable>"
 
