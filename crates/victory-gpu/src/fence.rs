@@ -2,19 +2,27 @@
 //! GPU yet, so only signals (the title's, later our queues') move one.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::object::{self, E_NOTIMPL, FENCE, HRESULT, Iid, Object, S_OK, Table, This, guid};
+use crate::object::{self, FENCE, HRESULT, Iid, Object, S_OK, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
 
-pub(crate) const FENCE_IIDS: [Iid; 4] = [
+pub(crate) const FENCE_IIDS: [Iid; 5] = [
     guid(
         0x0a753dcf,
         0xc4d8,
         0x4b91,
         [0xad, 0xf6, 0xbe, 0x5a, 0x60, 0xd9, 0x5a, 0x76],
+    ),
+    // ID3D12Fence1.
+    guid(
+        0x433685fe,
+        0xe22b,
+        0x4ca0,
+        [0xa8, 0xdb, 0xb5, 0xb4, 0xf4, 0xdd, 0x0e, 0x4a],
     ),
     PAGEABLE_IIDS[0],
     PAGEABLE_IIDS[1],
@@ -30,9 +38,18 @@ struct Fence {
     flags: u32,
     /// Events to set once the value reaches theirs (handles as integers).
     waiters: Mutex<Vec<(u64, usize)>>,
-    /// For [`pace`]: when each wait above was asked for.
-    #[cfg(all(windows, feature = "diagnostics"))]
-    asked: Mutex<Vec<pace::Asked>>,
+}
+
+/// Live fences by the address of their value, which titles also write
+/// through a list's bottom-of-pipe writes ([`written`]).
+static LIVE: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
+
+impl Drop for Fence {
+    fn drop(&mut self) {
+        LIVE.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&((&raw const self.value) as usize));
+    }
 }
 
 fn fence<'a>(this: This) -> &'a Fence {
@@ -53,9 +70,10 @@ pub(crate) extern "system" fn create(
         value: AtomicU64::new(initial),
         flags,
         waiters: Mutex::new(Vec::new()),
-        #[cfg(all(windows, feature = "diagnostics"))]
-        asked: Mutex::new(Vec::new()),
     });
+    LIVE.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert((&raw const fence.value) as usize, &raw const *fence as usize);
     object::hand_out(FENCE, fence, iid, &FENCE_IIDS, out)
 }
 
@@ -83,6 +101,13 @@ extern "system" fn release(this: This) -> u32 {
 pub(crate) extern "system" fn completed(this: This) -> u64 {
     fence(this).value.load(Ordering::Acquire)
 }
+/// The title's `GetCompletedValue`.
+extern "system" fn completed_called(this: This) -> u64 {
+    let value = completed(this);
+    #[cfg(all(windows, feature = "diagnostics"))]
+    crate::timeline::polled(this as usize, value);
+    value
+}
 extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c_void) -> HRESULT {
     let fence = fence(this);
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
@@ -90,41 +115,110 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
         if !event.is_null() {
             set_event(event as usize);
         }
-        #[cfg(all(windows, feature = "diagnostics"))]
-        pace::ready();
         return S_OK;
     }
     #[cfg(all(windows, feature = "diagnostics"))]
-    pace::waits(this, &fence.asked, value, fence.value.load(Ordering::Acquire));
+    crate::timeline::told("an event asked for", this as usize, value);
     if event.is_null() {
-        // With submissions sent to the card and not waited for
-        // (`crate::host::late`) the signal may be behind them: they are
-        // settled, which sets it.
-        #[cfg(windows)]
-        if crate::host::late() {
-            drop(waiters);
-            crate::host::settle_for_fence();
-            if fence.value.load(Ordering::Acquire) >= value {
-                return S_OK;
-            }
-            tracing::warn!(value, "blocking fence wait not implemented");
-            return E_NOTIMPL;
-        }
-        // shortcut: a null event means "block until reached"; nothing can
-        // reach it while no GPU work runs, so fail instead of hanging.
-        tracing::warn!(value, "blocking fence wait not implemented");
-        return E_NOTIMPL;
+        drop(waiters);
+        block_until(fence, value);
+        return S_OK;
     }
     waiters.push((value, event as usize));
     S_OK
 }
+
+/// After this long a blocking wait says so in the log, once, and runs what
+/// queues still hold as a present would: the thread blocked here cannot
+/// present.
+const BLOCKED_LONG: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// A null event: the call "will not return until the specified fence
+/// value(s) have been reached" (`ID3D12Fence::SetEventOnCompletion`). It
+/// waits in slices, and between them sends on and settles what may set the
+/// value: submissions sent to the card and not waited for
+/// (`crate::host::late`), and what queues hold behind a wait.
+fn block_until(fence: &Fence, value: u64) {
+    let start = std::time::Instant::now();
+    let mut said = false;
+    loop {
+        #[cfg(windows)]
+        if crate::host::late() {
+            crate::queue::before_sync();
+            crate::host::settle_for_fence();
+        }
+        let current = fence.value.load(Ordering::Acquire);
+        if current >= value {
+            return;
+        }
+        #[cfg(windows)]
+        // SAFETY: waits on the fence's value until a write wakes it
+        // (`WakeByAddressAll`) or 10 ms pass.
+        unsafe {
+            windows_sys::Win32::System::Threading::WaitOnAddress(
+                (&raw const fence.value).cast(),
+                (&raw const current).cast(),
+                size_of::<u64>(),
+                10,
+            );
+        }
+        #[cfg(not(windows))]
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        if fence.value.load(Ordering::Acquire) >= value {
+            return;
+        }
+        #[cfg(windows)]
+        crate::queue::release_held(false);
+        if !said && start.elapsed() >= BLOCKED_LONG {
+            said = true;
+            tracing::warn!(
+                value,
+                now = fence.value.load(Ordering::Acquire),
+                "a blocking fence wait has not been met for two seconds: what queues hold runs, and the wait goes on"
+            );
+            #[cfg(windows)]
+            crate::queue::release_forced();
+        }
+    }
+}
 /// Moves the fence to `value` and sets the events that waited for it.
 pub(crate) fn set(this: This, value: u64) {
     let fence = fence(this);
+    #[cfg(all(windows, feature = "diagnostics"))]
+    crate::timeline::told("a fence set", this as usize, value);
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
     fence.value.store(value, Ordering::Release);
-    #[cfg(all(windows, feature = "diagnostics"))]
-    pace::reached(this, &fence.asked, value);
+    waiters.retain(|&(wanted, event)| {
+        let reached = wanted <= value;
+        if reached {
+            set_event(event);
+        }
+        !reached
+    });
+    drop(waiters);
+    #[cfg(windows)]
+    // SAFETY: wake any guest thread polling/blocking via WaitOnAddress on the fence's GPU VA.
+    unsafe {
+        windows_sys::Win32::System::Threading::WakeByAddressAll((&raw const fence.value).cast());
+    }
+}
+/// A list's bottom-of-pipe write of `bytes` at `at` has landed
+/// (`crate::queue::Written::write`). If it went into a fence's value (the
+/// console hands out its address), the events waiting for what the fence
+/// holds now are set, as a signal sets them.
+pub(crate) fn written(at: usize, bytes: usize) {
+    let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((&start, &fence)) = live.range(..at + bytes).next_back() else {
+        return;
+    };
+    if start + size_of::<u64>() <= at {
+        return;
+    }
+    // SAFETY: a live fence: one being dropped is taken off the list first,
+    // under the lock held here.
+    let fence = unsafe { &*(fence as *const Fence) };
+    let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
+    let value = fence.value.load(Ordering::Acquire);
     waiters.retain(|&(wanted, event)| {
         let reached = wanted <= value;
         if reached {
@@ -134,6 +228,7 @@ pub(crate) fn set(this: This, value: u64) {
     });
 }
 pub(crate) extern "system" fn signal(this: This, value: u64) -> HRESULT {
+    let _called = crate::timeline::span("a fence set");
     set(this, value);
     // A queue may have waited for it: what it held runs now.
     #[cfg(windows)]
@@ -149,160 +244,6 @@ extern "system" fn gpu_address(this: This) -> u64 {
     (&raw const fence(this).value) as u64
 }
 
-/// How the title paces itself on its fences, measured (diagnostics
-/// builds): which value it waits for, how long until our line gets the
-/// fence there, and how many frames lie between the title's `Signal` on
-/// its queue and the fence being set. Run 233 put presents behind the
-/// line and the frame did not get shorter: the title waited somewhere
-/// else, and this says for what.
-#[cfg(all(windows, feature = "diagnostics"))]
-pub(crate) mod pace {
-    use std::sync::Mutex;
-    use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-    use std::time::Instant;
-
-    use crate::object::This;
-
-    pub(crate) struct Asked {
-        value: u64,
-        at: Instant,
-        frame: u64,
-        thread: u32,
-    }
-
-    /// The title's `Signal` calls on a queue not yet at the fence:
-    /// fence, value, when, frame.
-    static QUEUED: Mutex<Vec<(usize, u64, Instant, u64)>> = Mutex::new(Vec::new());
-    /// The thread that presents.
-    static RENDER: AtomicU32 = AtomicU32::new(0);
-    /// Since the last line: waits already met; waits not met; of those,
-    /// the render thread's; reached waits, their microseconds, their
-    /// frames between; the render thread's reached waits and microseconds;
-    /// signals set, their microseconds since the title's call, their
-    /// frames between.
-    static N: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
-    static SAID: AtomicU64 = AtomicU64::new(0);
-    static LINE_AT: AtomicU64 = AtomicU64::new(0);
-
-    /// Whether events are said one by one now: four seconds of every two
-    /// minutes of the wall clock, the same seconds in which the loader says
-    /// the title's `mwaitx` waits (`console_insn`), to lay the two side by side.
-    fn detail_now() -> bool {
-        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).is_ok_and(|d| d.as_secs() % 120 < 4)
-    }
-
-    fn thread() -> u32 {
-        // SAFETY: a plain query.
-        unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }
-    }
-
-    pub(super) fn ready() {
-        N[0].fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub(super) fn waits(fence: This, asked: &Mutex<Vec<Asked>>, value: u64, now: u64) {
-        let thread = thread();
-        let render = thread == RENDER.load(Ordering::Relaxed);
-        N[1].fetch_add(1, Ordering::Relaxed);
-        if render {
-            N[2].fetch_add(1, Ordering::Relaxed);
-        }
-        let frame = crate::queue::presented();
-        if detail_now() || SAID.fetch_add(1, Ordering::Relaxed) < 48 {
-            tracing::info!(
-                "pace: the title waits for fence {fence:?} value {value} (it is at {now}) in frame {frame}, on {}",
-                if render { "the render thread".to_string() } else { format!("thread {thread}") }
-            );
-        }
-        let mut asked = asked.lock().unwrap_or_else(|e| e.into_inner());
-        if asked.len() < 4096 {
-            asked.push(Asked { value, at: Instant::now(), frame, thread });
-        }
-    }
-
-    /// The title called `Signal` for `fence` on a queue.
-    pub(crate) fn signal_called(fence: usize, value: u64) {
-        let mut queued = QUEUED.lock().unwrap_or_else(|e| e.into_inner());
-        if queued.len() < 4096 {
-            queued.push((fence, value, Instant::now(), crate::queue::presented()));
-        }
-    }
-
-    pub(super) fn reached(fence: This, asked: &Mutex<Vec<Asked>>, value: u64) {
-        let frame = crate::queue::presented();
-        let render = RENDER.load(Ordering::Relaxed);
-        {
-            let mut queued = QUEUED.lock().unwrap_or_else(|e| e.into_inner());
-            queued.retain(|&(f, v, at, called)| {
-                let done = f == fence as usize && v <= value;
-                if done {
-                    N[8].fetch_add(1, Ordering::Relaxed);
-                    N[9].fetch_add(at.elapsed().as_micros() as u64, Ordering::Relaxed);
-                    N[10].fetch_add(frame.saturating_sub(called), Ordering::Relaxed);
-                    if detail_now() || SAID.fetch_add(1, Ordering::Relaxed) < 48 {
-                        tracing::info!(
-                            "pace: fence {fence:?} is set to {v}, {:.1} ms after the title's Signal for it (called in frame {called}, set in frame {frame})",
-                            at.elapsed().as_micros() as f64 / 1e3
-                        );
-                    }
-                }
-                !done
-            });
-        }
-        let mut asked = asked.lock().unwrap_or_else(|e| e.into_inner());
-        asked.retain(|a| {
-            let done = a.value <= value;
-            if done {
-                let us = a.at.elapsed().as_micros() as u64;
-                N[3].fetch_add(1, Ordering::Relaxed);
-                N[4].fetch_add(us, Ordering::Relaxed);
-                N[5].fetch_add(frame.saturating_sub(a.frame), Ordering::Relaxed);
-                if a.thread == render {
-                    N[6].fetch_add(1, Ordering::Relaxed);
-                    N[7].fetch_add(us, Ordering::Relaxed);
-                }
-                if detail_now() || SAID.fetch_add(1, Ordering::Relaxed) < 48 {
-                    tracing::info!(
-                        "pace: fence {fence:?} reached {} {:.1} ms after the wait for it (asked in frame {}, reached in frame {frame})",
-                        a.value,
-                        us as f64 / 1e3,
-                        a.frame
-                    );
-                }
-            }
-            !done
-        });
-    }
-
-    /// Once a frame, on the thread that presents: a line every 256 frames.
-    pub(crate) fn frame() {
-        RENDER.store(thread(), Ordering::Relaxed);
-        let frame = crate::queue::presented();
-        let last = LINE_AT.load(Ordering::Relaxed);
-        if frame < last + 256 {
-            return;
-        }
-        LINE_AT.store(frame, Ordering::Relaxed);
-        let n: Vec<f64> = N.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64).collect();
-        let frames = (frame - last).max(1) as f64;
-        let per = |a: f64, b: f64| if b > 0.0 { a / b } else { 0.0 };
-        tracing::info!(
-            "pace, per frame: fence waits already met {:.2}, not met {:.2} (the render thread's {:.2}); a wait is met {:.1} ms and {:.2} frames after it was asked \
-             (the render thread's: {:.1} ms, {:.1} ms a frame); the title's queue signals: {:.2} a frame, a fence is set {:.1} ms and {:.2} frames after the title's Signal call",
-            n[0] / frames,
-            n[1] / frames,
-            n[2] / frames,
-            per(n[4], n[3]) / 1e3,
-            per(n[5], n[3]),
-            per(n[7], n[6]) / 1e3,
-            n[7] / frames / 1e3,
-            n[8] / frames,
-            per(n[9], n[8]) / 1e3,
-            per(n[10], n[8]),
-        );
-    }
-}
-
 /// IUnknown 3, object 4, device child 1, fence 3, fence 1 (2, a console
 /// one among them).
 static FUNCTIONS: Table<24> = {
@@ -310,7 +251,7 @@ static FUNCTIONS: Table<24> = {
     f[0] = query as *const ();
     f[2] = release as *const ();
     f[7] = object::parent_device as *const (); // 0x38
-    f[8] = completed as *const (); // 0x40
+    f[8] = completed_called as *const (); // 0x40
     f[9] = set_event_on_completion as *const (); // 0x48
     f[10] = signal as *const (); // 0x50
     f[11] = creation_flags as *const (); // 0x58
@@ -346,13 +287,119 @@ mod tests {
         assert_eq!(wait(f, 5, event), S_OK, "already reached");
         // SAFETY: as above.
         assert_eq!(unsafe { WaitForSingleObject(event, 0) }, WAIT_OBJECT_0);
-        assert_eq!(wait(f, 9, std::ptr::null_mut()), E_NOTIMPL);
         // The title reads the value at the fence's address.
         let at = slot::<extern "system" fn(This) -> u64>(f, 0x60)(f);
         // SAFETY: the fence's value.
         assert_eq!(unsafe { *(at as *const u64) }, 5);
         // SAFETY: ours.
         unsafe { CloseHandle(event) };
+        assert_eq!(slot::<extern "system" fn(This) -> u32>(f, 0x10)(f), 0);
+    }
+
+    /// A null event blocks until the value is reached, however long that
+    /// takes, by a signal from another thread or by a write at the fence's
+    /// address; it neither fails nor gives up.
+    #[test]
+    fn a_null_event_blocks_until_the_value_is_reached() {
+        type Wait = extern "system" fn(This, u64, *mut c_void) -> HRESULT;
+        type Signal = extern "system" fn(This, u64) -> HRESULT;
+        let mut f = std::ptr::null();
+        assert_eq!(create(std::ptr::null(), 0, 0, &FENCE_IIDS[0], &mut f), S_OK);
+        let wait = slot::<Wait>(f, 0x48);
+        let address = f as usize;
+        let late = std::time::Duration::from_millis(400);
+
+        let signaller = std::thread::spawn(move || {
+            std::thread::sleep(late);
+            let f = address as This;
+            slot::<Signal>(f, 0x50)(f, 3)
+        });
+        let start = std::time::Instant::now();
+        assert_eq!(wait(f, 3, std::ptr::null_mut()), S_OK);
+        assert!(start.elapsed() >= late, "returned before the signal");
+        assert_eq!(completed(f), 3);
+        assert_eq!(signaller.join().unwrap(), S_OK);
+
+        // A list's bottom-of-pipe write at the fence's GPU address.
+        let at = slot::<extern "system" fn(This) -> u64>(f, 0x60)(f) as usize;
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(late);
+            crate::queue::Written::Value(7).write(at as *mut u8, 8);
+        });
+        let start = std::time::Instant::now();
+        assert_eq!(wait(f, 7, std::ptr::null_mut()), S_OK);
+        assert!(start.elapsed() >= late, "returned before the write");
+        assert_eq!(completed(f), 7);
+        writer.join().unwrap();
+        assert_eq!(slot::<extern "system" fn(This) -> u32>(f, 0x10)(f), 0);
+    }
+
+    #[test]
+    fn fence1_interface_is_created_and_queried() {
+        const FENCE1_IID: Iid = guid(
+            0x433685fe,
+            0xe22b,
+            0x4ca0,
+            [0xa8, 0xdb, 0xb5, 0xb4, 0xf4, 0xdd, 0x0e, 0x4a],
+        );
+        type Query = extern "system" fn(This, *const Iid, *mut This) -> HRESULT;
+        type Flags = extern "system" fn(This) -> u32;
+        type Release = extern "system" fn(This) -> u32;
+
+        // Direct creation as ID3D12Fence1, and GetCreationFlags at slot 0x58.
+        let mut f1 = std::ptr::null();
+        assert_eq!(create(std::ptr::null(), 3, 0x5, &FENCE1_IID, &mut f1), S_OK);
+        assert!(!f1.is_null());
+        assert_eq!(slot::<Flags>(f1, 0x58)(f1), 0x5);
+        assert_eq!(slot::<Release>(f1, 0x10)(f1), 0);
+
+        // QueryInterface from ID3D12Fence to ID3D12Fence1 returns the same object.
+        let mut f = std::ptr::null();
+        assert_eq!(
+            create(std::ptr::null(), 0, 0x2, &FENCE_IIDS[0], &mut f),
+            S_OK
+        );
+        let mut queried = std::ptr::null();
+        assert_eq!(slot::<Query>(f, 0x00)(f, &FENCE1_IID, &mut queried), S_OK);
+        assert_eq!(queried, f);
+        assert_eq!(slot::<Flags>(queried, 0x58)(queried), 0x2);
+        assert_eq!(slot::<Release>(queried, 0x10)(queried), 1);
+        assert_eq!(slot::<Release>(f, 0x10)(f), 0);
+    }
+
+    /// A list's bottom-of-pipe write at the fence's GPU address sets the
+    /// events waiting for the value it writes, as a signal does.
+    #[cfg(windows)]
+    #[test]
+    fn a_write_at_the_fence_address_sets_waiting_events() {
+        use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+        use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+
+        let mut f = std::ptr::null();
+        assert_eq!(create(std::ptr::null(), 0, 0, &FENCE_IIDS[0], &mut f), S_OK);
+        let wait = slot::<extern "system" fn(This, u64, *mut c_void) -> HRESULT>(f, 0x48);
+        let at = slot::<extern "system" fn(This) -> u64>(f, 0x60)(f) as *mut u8;
+        // SAFETY: plain auto-reset events.
+        let events = [(); 2].map(|()| unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) });
+        assert!(events.iter().all(|e| !e.is_null()));
+        assert_eq!(wait(f, 5, events[0]), S_OK);
+        assert_eq!(wait(f, 9, events[1]), S_OK);
+        // SAFETY (below): valid events.
+        let set = |e| unsafe { WaitForSingleObject(e, 0) } == WAIT_OBJECT_0;
+
+        crate::queue::Written::Value(5).write(at, 8);
+        assert_eq!(completed(f), 5);
+        assert!(set(events[0]), "the event for 5 is set");
+        assert!(!set(events[1]), "the event for 9 is not");
+        // Four bytes, the low half of the value.
+        crate::queue::Written::Value(9).write(at, 4);
+        assert_eq!(completed(f), 9);
+        assert!(set(events[1]), "the event for 9 is set");
+
+        for e in events {
+            // SAFETY: ours.
+            unsafe { CloseHandle(e) };
+        }
         assert_eq!(slot::<extern "system" fn(This) -> u32>(f, 0x10)(f), 0);
     }
 }

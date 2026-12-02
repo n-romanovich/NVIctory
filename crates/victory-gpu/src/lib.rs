@@ -15,67 +15,100 @@
 //! share, [`console`] which console model the title sees. Planned:
 //! `present` (swap chain).
 
-#[cfg(all(windows, feature = "diagnostics"))]
-mod backreads;
+// A `drop` of a reference drops nothing: a lock meant to be let go there stays held.
+#![deny(dropping_references)]
+
 #[cfg(windows)]
+mod ahead;
+#[cfg(windows)]
+mod alias_rt;
+mod ambient;
+#[cfg(windows)]
+pub mod bench;
+#[cfg(windows)]
+mod mirror;
+#[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
 #[cfg(windows)]
-mod cardmeter;
-#[cfg(all(windows, feature = "diagnostics"))]
-mod renderdoc;
-#[cfg(all(windows, feature = "diagnostics"))]
-mod shot;
+mod compose;
 pub mod console;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod faultbook;
+#[cfg(windows)]
+mod cores;
 pub mod descriptor;
 pub mod device;
 #[cfg(windows)]
-mod drvwatch;
+mod draw;
+#[cfg(windows)]
+pub mod dxr;
+pub mod dxgi;
+#[cfg(windows)]
+mod external;
+pub mod fence;
 #[cfg(windows)]
 mod fpsbox;
-#[cfg(windows)]
-mod stats;
-#[cfg(windows)]
-mod spread;
-#[cfg(windows)]
-mod draw;
-pub mod dxgi;
-pub mod fence;
 pub mod frame;
-#[cfg_attr(not(windows), allow(dead_code))]
-mod heap_pass;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod book;
 #[cfg(windows)]
-pub mod framelog;
+mod gpudetile;
 #[cfg(windows)]
-mod heap_worker;
+mod heap_marks;
 #[cfg(windows)]
 mod host;
 #[cfg(windows)]
+mod stats;
+/// The F1 settings menu is shown (`host/menu.rs`): the title gets no keyboard meanwhile
+/// (read by the input module).
+pub static SETTINGS_MENU_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Counts the times F1's KEY BINDINGS wrote the mouse and keyboard bindings file: the input
+/// module reads the file again when it changes.
+pub static MNK_BINDINGS_CHANGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+#[cfg(windows)]
 mod indirect;
+#[cfg(windows)]
+mod hlsl;
+mod mesh_rest;
 #[cfg(windows)]
 mod inplace;
 #[cfg(windows)]
 mod port;
 #[cfg(windows)]
-pub mod port_descriptors;
+mod land;
 pub mod list;
 pub mod object;
 pub mod pipeline;
 #[cfg(windows)]
-mod plaincopy;
+mod picked;
+#[cfg(windows)]
+mod pool;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod popwatch;
 #[cfg(windows)]
 mod primitive;
-#[cfg(all(windows, feature = "diagnostics"))]
-mod profile;
 pub mod query;
 pub mod queue;
+#[cfg(all(windows, feature = "diagnostics"))]
+pub mod replay;
 #[cfg(windows)]
-mod queue2;
+mod census;
+#[cfg(windows)]
+pub mod commit;
+#[cfg(windows)]
+mod residency;
 pub mod resource;
+pub mod ps5save;
+pub mod save_share;
 pub mod root;
 #[cfg(windows)]
+mod safecopy;
+#[cfg(windows)]
 mod sampler;
+#[cfg(windows)]
+mod sampled;
 #[cfg(windows)]
 pub mod shader_cache;
 #[cfg(windows)]
@@ -86,7 +119,19 @@ mod shadow;
 mod tiles;
 pub mod signature;
 #[cfg(windows)]
+pub mod streamline;
+mod switch;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod ab;
+#[cfg(windows)]
+mod tdr;
+#[cfg(windows)]
 mod texture;
+pub mod timeline;
+#[cfg(windows)]
+pub mod titlewrite;
+#[cfg(windows)]
+mod upload;
 #[cfg(windows)]
 mod watch;
 #[cfg(windows)]
@@ -94,19 +139,64 @@ mod texback;
 
 #[cfg(windows)]
 pub use host::on_failure;
-/// Pre-initializes the host D3D12 device before title threads start (avoids
-/// triggering the title's 30-second startup watchdog during cold driver init).
+pub use host::log_defrag_counters;
+/// Reserves the address space for memory shaders read by address; call it
+/// first thing, before the process's other allocations can fill [4 GiB, 2^37).
 #[cfg(windows)]
-pub fn warmup_host() {
-    let _ = host::host();
+pub use upload::reserve_space as reserve_upload_space;
+
+/// Whether `switch` is on now, if it is one of those `VICTORY_AB` turns on and
+/// off while the title runs (`ab`).
+#[cfg(all(windows, feature = "diagnostics"))]
+pub fn switched(switch: &str) -> Option<bool> {
+    ab::pick(switch)
+}
+
+/// What the frame is at (`copystat::phase`), for the sampling profiler.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub fn frame_phase() -> u32 {
+    copystat::phase()
+}
+
+/// For a run of the title, not for the tools: the process on the cores with the larger
+/// last-level cache, where a processor has them on one half (`VICTORY_CACHE_CORES`).
+#[cfg(windows)]
+pub fn place_process() {
+    cores::place_process();
+}
+
+/// For a thread of another crate below the frame's in priority (DirectStorage's): on the
+/// half the process was not placed on ([`place_process`]); nothing where it was not.
+#[cfg(windows)]
+pub fn keep_off_the_frames_cores(what: &str) {
+    cores::keep_off_the_frames_cores(what);
+}
+
+/// The logical processors [`keep_off_the_frames_cores`] leaves a thread on.
+pub fn off_the_frames_cores() -> usize {
+    #[cfg(windows)]
+    {
+        cores::off_the_frames_cores()
+    }
+    #[cfg(not(windows))]
+    {
+        std::thread::available_parallelism().map_or(4, |n| n.get())
+    }
+}
+
+/// Frames the title has begun (its frame waits that ended), for logs.
+pub fn frames_begun() -> u64 {
+    frame::current()
 }
 #[cfg(windows)]
-pub use inplace::{
-    title_memory_freeing, title_memory_section, title_memory_section_closed, title_memory_view,
+pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view};
+#[cfg(windows)]
+pub use shadow::{
+    title_memory_gpu_readonly, title_memory_gpu_writable, title_memory_write_combined,
 };
 #[cfg(windows)]
 pub use watch::{
-    Remapping, title_memory_committed, title_memory_reading, title_memory_reading_range,
-    title_memory_remapped, title_memory_remapping, title_memory_remapping_range,
-    title_memory_written, writing as kernel_will_write,
+    SoftViews, kernel_writing, soft_view_guards, title_memory_allocated, title_memory_freed, title_memory_made_real,
+    title_memory_reading, title_memory_remapped, title_memory_remapping, title_memory_splitting, title_memory_unmapping,
+    title_memory_written, use_lazy_views, use_soft_views, writing as kernel_will_write,
 };

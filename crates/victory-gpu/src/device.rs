@@ -346,20 +346,24 @@ fn feature_levels(data: *mut c_void) -> HRESULT {
     }
 }
 
-/// Device methods 0x1c8 and 0x218 (`SLOT`). The title calls both
-/// (title+0x2477578 and title+0x24800d5) as `(this, description, interface
-/// id, out)`, asks for `ID3D12PipelineState`, and on success keeps the
-/// object `out` names and draws with it. They are the console's
-/// pipelines from precompiled binaries (code and metadata per stage, the
-/// title's root signature, a register image), called in one burst while
-/// loading: a cache. On failure the title makes the same pipeline later the
-/// usual way (`create_stream`), so nothing goes missing (run 335: every call
-/// in the first 36 s, then 727 mesh and 1,016 pixel pipelines made normally;
-/// upstream VIctory #3163 says the same, and that answering them made things
-/// worse there). The calls fail as they always did, with `out` null, and the
-/// first ones log what the description holds.
-/// shortcut: not implemented. Answering `S_OK` here without making the
-/// pipeline would hand the title whatever its stack held as an object.
+/// Device methods 0x1c8 `DeserializeGraphicsPipelineStateX` and 0x218
+/// `DeserializeComputePipelineStateX` (`SLOT`): `(this, description,
+/// interface id, out)`, a pipeline the console's driver compiled and the
+/// title cached. The title calls them (title+0x2477578 and title+0x24800d5)
+/// before it makes a pipeline, and when one is refused it makes that
+/// pipeline itself from its shaders, through the creation methods, which
+/// translate them. Measured in the prison cell (issue 44): every 0x218 call
+/// was followed by a compute pipeline made (2,048 calls, 2,100 made); the
+/// 0x1c8 calls come in a run of more than 8,192 at the world's load, before
+/// the title makes its 50,000 graphics pipelines. The draws dropped in
+/// those runs were all left out on purpose (ray tracing), apart from one
+/// dispatch at the load. So the refusal costs nothing on the screen. The first calls
+/// and every power of two say so, with the pipelines made so far and the
+/// description's first words (for anyone who takes up loading them).
+/// shortcut: refused. Their parts are console shader code and the console
+/// driver's register state; upstream's loading of the compute ones
+/// (`VICTORY_DESERIALIZE_COMPUTE`) made the scene grey (dispatches of code
+/// the translator does not take), so the title's own path is kept.
 extern "system" fn unknown_pipeline<const SLOT: usize>(
     _: This,
     desc: *const u8,
@@ -392,87 +396,31 @@ extern "system" fn unknown_pipeline<const SLOT: usize>(
         let first = description
             .as_ref()
             .and_then(|w| words(w[0] as usize));
-        tracing::warn!(
-            slot = format_args!("{:#x}", SLOT),
+        let made = |i: usize| crate::pipeline::MADE[i].load(Ordering::Relaxed);
+        tracing::info!(
+            method = if SLOT == 0x218 { "DeserializeComputePipelineStateX" } else { "DeserializeGraphicsPipelineStateX" },
             calls,
+            made_graphics = made(0),
+            made_compute = made(1),
             description = format_args!("{description:x?}"),
             first_points_at = format_args!("{first:x?}"),
-            "a pipeline creation method that is not implemented: the title goes without this pipeline"
+            "a pipeline the console compiled is not loaded: the title makes it from its shaders instead (nothing is missing)"
         );
-    }
-    #[cfg(windows)]
-    if let Some(dir) = std::env::var_os("VICTORY_NATIVE_PSO_DUMP") {
-        dump_native(SLOT, desc as usize, std::path::Path::new(&dir));
     }
     E_NOTIMPL
 }
 
-/// `VICTORY_NATIVE_PSO_DUMP=<dir>` (diagnostics; off unless set): the blobs
-/// a 0x1c8 / 0x218 description names, once per description key (0x218: its
-/// word 11, a 64-bit hash; 0x1c8: the code pointers of words 5 and 9).
-/// Files: `<dir>/<slot>_<key>/desc.bin` (the first 0x80 bytes), `root.bin`
-/// (0x80 bytes at word 0), `w<i>_<size>.bin` for each (pointer, size) pair
-/// at words (1,2) (3,4) (5,6) (7,8) (9,10) (11,12), and `p9.bin` /
-/// `p10.bin` (0x100 bytes at 0x218's two unsized pointers). Everything is
-/// read through the kernel (`host::read_into`): an unmapped pointer is
-/// skipped, never touched.
-#[cfg(windows)]
-fn dump_native(slot: usize, desc: usize, dir: &std::path::Path) {
-    use std::sync::Mutex;
-    static SEEN: Mutex<Vec<(usize, u64)>> = Mutex::new(Vec::new());
-    let read = |at: usize, n: usize| -> Option<Vec<u8>> {
-        let mut b = vec![0u8; n];
-        (at != 0 && n <= 1 << 20 && crate::host::read_into(at as *const u8, &mut b)).then_some(b)
-    };
-    let Some(d) = read(desc, 0x100) else {
-        return;
-    };
-    let w = |i: usize| u64::from_le_bytes(d[8 * i..8 * i + 8].try_into().unwrap_or([0; 8]));
-    // 0x218: its code pointer (word 11 is not a key: gfx41); 0x1c8: the
-    // code pointers of words 5 and 9.
-    let key = if slot == 0x218 { w(5) } else { w(5) ^ (w(9) << 1) };
-    {
-        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-        if seen.contains(&(slot, key)) || seen.len() >= 16384 {
-            return;
-        }
-        seen.push((slot, key));
-    }
-    let sub = dir.join(format!("{slot:x}_{key:016x}"));
-    let _ = std::fs::create_dir_all(&sub);
-    let _ = std::fs::write(sub.join("desc.bin"), &d);
-    if let Some(r) = read(w(0) as usize, 0x80) {
-        let _ = std::fs::write(sub.join("root.bin"), r);
-    }
-    // The root signature's serialized form, once per root object.
-    {
-        static ROOTS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
-        let mut roots = ROOTS.lock().unwrap_or_else(|e| e.into_inner());
-        if !roots.contains(&w(0)) {
-            roots.push(w(0));
-            if let Some(b) = crate::root::blob(w(0) as usize as crate::object::This) {
-                let _ = std::fs::create_dir_all(dir.join("roots"));
-                let _ = std::fs::write(dir.join("roots").join(format!("{:x}.bin", w(0))), b);
-            }
+/// The host device's state: the console's device is removed when the host's is
+/// (VIctory 13185f5: the default answer, E_NOTIMPL, reads as a lost device).
+extern "system" fn removed_reason(_: This) -> HRESULT {
+    #[cfg(windows)]
+    if let Some(host) = crate::host::host() {
+        // SAFETY: a plain query.
+        if let Err(e) = unsafe { host.device.GetDeviceRemovedReason() } {
+            return e.code().0;
         }
     }
-    let pairs: &[usize] = if slot == 0x218 { &[1, 3, 5, 7] } else { &[1, 3, 5, 7, 9, 11, 13, 15] };
-    for &i in pairs {
-        let (at, size) = (w(i) as usize, w(i + 1) as usize);
-        if at == 0 || size == 0 || size > 1 << 20 {
-            continue;
-        }
-        if let Some(b) = read(at, size) {
-            let _ = std::fs::write(sub.join(format!("w{i}_{size:x}.bin")), b);
-        }
-    }
-    if slot == 0x218 {
-        for i in [9usize, 10] {
-            if let Some(b) = read(w(i) as usize, 0x100) {
-                let _ = std::fs::write(sub.join(format!("p{i}.bin")), b);
-            }
-        }
-    }
+    S_OK
 }
 
 /// IUnknown 3, object methods 4, device methods 76 (0x18-0x290), then the
@@ -507,6 +455,7 @@ static FUNCTIONS: Table<160> = {
     f[28] = resource::create_heap as *const (); // 0xe0
     f[29] = resource::create_placed as *const (); // 0xe8
     f[36] = fence::create as *const (); // 0x120
+    f[37] = removed_reason as *const (); // 0x128
     f[38] = resource::copyable_footprints as *const (); // 0x130
     f[39] = query::create as *const (); // 0x138
     f[41] = signature::create as *const (); // 0x148
