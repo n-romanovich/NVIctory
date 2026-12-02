@@ -29,14 +29,18 @@ if (-not (Test-Path $baseExe)) {
 
 $cfgGameDir = ""
 $cfgDataDir = ""
-$configPath = Join-Path $RepoRoot "victory.toml"
+$configPath = if (-not [string]::IsNullOrWhiteSpace($env:VICTORY_CONFIG) -and (Test-Path $env:VICTORY_CONFIG)) {
+    $env:VICTORY_CONFIG
+} else {
+    Join-Path $RepoRoot "victory.toml"
+}
 if (Test-Path $configPath) {
     foreach ($line in Get-Content $configPath) {
-        if ([string]::IsNullOrWhiteSpace($cfgGameDir) -and $line -match '^\s*game_dir\s*=\s*[''"](.+?)[''"]') {
-            $cfgGameDir = $Matches[1]
+        if ([string]::IsNullOrWhiteSpace($cfgGameDir) -and $line -match '^\s*game_dir\s*=\s*([''"])(.+?)\1') {
+            $cfgGameDir = if ($Matches[1] -eq '"') { $Matches[2] -replace '\\\\', '\' } else { $Matches[2] }
         }
-        if ([string]::IsNullOrWhiteSpace($cfgDataDir) -and $line -match '^\s*data_dir\s*=\s*[''"](.+?)[''"]') {
-            $cfgDataDir = $Matches[1]
+        if ([string]::IsNullOrWhiteSpace($cfgDataDir) -and $line -match '^\s*data_dir\s*=\s*([''"])(.+?)\1') {
+            $cfgDataDir = if ($Matches[1] -eq '"') { $Matches[2] -replace '\\\\', '\' } else { $Matches[2] }
         }
     }
 }
@@ -57,6 +61,21 @@ if ([string]::IsNullOrWhiteSpace($TitleExe) -and -not [string]::IsNullOrWhiteSpa
         $firstExe = Get-ChildItem -Path $cfgGameDir -Filter "*.exe" -File | Sort-Object Name | Select-Object -First 1
         if ($null -ne $firstExe) {
             $TitleExe = $firstExe.FullName
+        }
+    }
+}
+
+if ([string]::IsNullOrWhiteSpace($TitleExe) -and -not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
+    $launcherIni = Join-Path $env:LOCALAPPDATA "victory\launcher.ini"
+    if (Test-Path $launcherIni) {
+        foreach ($line in Get-Content $launcherIni) {
+            if ($line -match '^\s*exe\s*=\s*(.+?)\s*$') {
+                $candExe = $Matches[1].Trim('"', "'")
+                if (-not [string]::IsNullOrWhiteSpace($candExe) -and (Test-Path $candExe)) {
+                    $TitleExe = $candExe
+                    break
+                }
+            }
         }
     }
 }
